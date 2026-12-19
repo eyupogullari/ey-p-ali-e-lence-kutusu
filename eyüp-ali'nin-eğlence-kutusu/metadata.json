@@ -1,6 +1,0 @@
-{
-  "name": "Eyüp Ali'nin Eğlence Kutusu",
-  "description": "0-4 yaş çocuklar için yapay zeka destekli hayvan telefonu, eğitici zeka oyunları ve arkadaşça soru-cevap uygulaması.",
-  "requestFramePermissions": ["microphone"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
