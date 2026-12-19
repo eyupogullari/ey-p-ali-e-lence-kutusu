@@ -1,0 +1,8 @@
+[{
+      "relation": ["delegate_permission/common.handle_all_urls"],
+      "target": {
+        "namespace": "android_app",
+        "package_name": "io.github.eyupogullari.twa",
+        "sha256_cert_fingerprints": ["0F:33:79:8B:74:80:55:54:C4:A5:36:A7:35:9C:67:6C:A1:AD:3A:49:C7:69:AB:82:45:B2:4A:72:31:D2:63:D9"]
+      }
+    }]
