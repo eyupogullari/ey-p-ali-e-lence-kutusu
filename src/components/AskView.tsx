@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, Send, Volume2 } from 'lucide-react';
 import { ANIMALS, ASK_SUGGESTIONS, type AgeGroup } from '../data/animals';
 import { getAgeProfile } from '../game/gameLogic';
+import { askDualModeAI } from '../utils/aiMemory';
 import { AnimalAvatar } from './AnimalAvatar';
 import { speakText, stopAllSpeech } from '../utils/sound';
 
@@ -40,7 +41,7 @@ export function AskView({ childName, ageGroup, voiceEnabled }: AskViewProps) {
   const [loading, setLoading] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isListening, setIsListening] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
 
@@ -72,34 +73,21 @@ export function AskView({ childName, ageGroup, voiceEnabled }: AskViewProps) {
     const cleaned = question.trim();
     if (!cleaned || loading) return;
 
-    setErrorMsg(null);
+    setNoticeMsg(null);
     const nextHistory = [...messages, { role: 'user' as const, text: cleaned }];
     setMessages(nextHistory);
     setLoading(true);
 
-    try {
-      const res = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: cleaned,
-          childName,
-          ageGroup,
-          history: messages.slice(-6),
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data?.error || 'Şu an yanıt alınamadı.');
-      }
-      const reply = String(data.reply || '').trim();
-      setMessages([...nextHistory, { role: 'assistant', text: reply }]);
-      readReply(reply);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Bağlantı hatası oluştu.');
-    } finally {
-      setLoading(false);
-    }
+    const result = await askDualModeAI({
+      message: cleaned,
+      childName,
+      ageGroup,
+      history: messages.slice(-6),
+    });
+
+    setMessages([...nextHistory, { role: 'assistant', text: result.reply }]);
+    setLoading(false);
+    readReply(result.reply);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -123,7 +111,7 @@ export function AskView({ childName, ageGroup, voiceEnabled }: AskViewProps) {
     };
     const Rec = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!Rec) {
-      setErrorMsg('Bu tarayıcıda sesli soru desteklenmiyor. Sorunu yazabilir veya kartlara dokunabilirsin.');
+      setNoticeMsg('Bu tarayıcıda sesli soru desteklenmiyor. Sorunu yazabilir veya düğmelere dokunabilirsin.');
       return;
     }
 
@@ -139,7 +127,7 @@ export function AskView({ childName, ageGroup, voiceEnabled }: AskViewProps) {
     };
     rec.onerror = () => {
       setIsListening(false);
-      setErrorMsg('Ses algılanamadı. Tekrar deneyebilirsin.');
+      setNoticeMsg('Ses algılanamadı. Tekrar deneyebilirsin.');
     };
     rec.onend = () => setIsListening(false);
     recognitionRef.current = rec;
@@ -204,9 +192,9 @@ export function AskView({ childName, ageGroup, voiceEnabled }: AskViewProps) {
         <div ref={endRef} />
       </div>
 
-      {errorMsg && (
-        <p role="alert" className="text-sm font-bold text-[#D44139] text-center">
-          {errorMsg}
+      {noticeMsg && (
+        <p role="status" className="text-sm font-bold text-[#6E5B4C] text-center">
+          {noticeMsg}
         </p>
       )}
 

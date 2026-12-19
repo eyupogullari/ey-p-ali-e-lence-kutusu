@@ -1,12 +1,15 @@
-// Web Audio API sound effects, playful phone ringtone, and Gemini TTS + browser speech fallback
+// Pure client-side Web Audio API sound effects, playful phone ringtone, and built-in Turkish SpeechSynthesis (tr-TR)
+
+import { ANIMALS } from '../data/animals';
 
 let audioCtx: AudioContext | null = null;
 let ringInterval: number | null = null;
-let currentAudio: HTMLAudioElement | null = null;
 
 function getCtx(): AudioContext | null {
   if (typeof window === 'undefined') return null;
-  const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const Ctx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   if (!Ctx) return null;
   if (!audioCtx) {
     audioCtx = new Ctx();
@@ -17,7 +20,13 @@ function getCtx(): AudioContext | null {
   return audioCtx;
 }
 
-function playTone(freq: number, duration = 0.14, type: OscillatorType = 'sine', volume = 0.12, delay = 0) {
+function playTone(
+  freq: number,
+  duration = 0.14,
+  type: OscillatorType = 'sine',
+  volume = 0.12,
+  delay = 0
+) {
   const ctx = getCtx();
   if (!ctx) return;
   const now = ctx.currentTime + delay;
@@ -115,85 +124,58 @@ export function stopRingtone() {
 }
 
 export function stopAllSpeech() {
-  if (currentAudio) {
-    currentAudio.pause();
-    currentAudio = null;
-  }
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    window.speechSynthesis.cancel();
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // Ignore
+    }
   }
 }
 
-function speakWithBrowserFallback(text: string, onEnd?: () => void) {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-    onEnd?.();
-    return;
-  }
-  try {
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = 'tr-TR';
-    utterance.rate = 0.96;
-    utterance.pitch = 1.12;
-    const voices = window.speechSynthesis.getVoices();
-    const trVoice = voices.find((v) => v.lang.toLowerCase().startsWith('tr'));
-    if (trVoice) utterance.voice = trVoice;
-    utterance.onend = () => onEnd?.();
-    utterance.onerror = () => onEnd?.();
-    window.speechSynthesis.speak(utterance);
-  } catch {
-    onEnd?.();
-  }
-}
-
-export async function speakText(
+export function speakText(
   text: string,
   options: {
     enabled?: boolean;
     animalId?: string;
     onStart?: () => void;
     onEnd?: () => void;
-    useGeminiTTS?: boolean;
   } = {}
-): Promise<void> {
-  const { enabled = true, animalId, onStart, onEnd, useGeminiTTS = true } = options;
+): void {
+  const { enabled = true, animalId, onStart, onEnd } = options;
   stopAllSpeech();
   if (!enabled || !text.trim()) {
     onEnd?.();
     return;
   }
-
-  onStart?.();
-
-  if (useGeminiTTS) {
-    try {
-      const res = await fetch('/api/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, animalId }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.audioBase64) {
-          const mime = data.mimeType || 'audio/wav';
-          const audio = new Audio(`data:${mime};base64,${data.audioBase64}`);
-          currentAudio = audio;
-          audio.onended = () => {
-            if (currentAudio === audio) currentAudio = null;
-            onEnd?.();
-          };
-          audio.onerror = () => {
-            if (currentAudio === audio) currentAudio = null;
-            speakWithBrowserFallback(text, onEnd);
-          };
-          await audio.play();
-          return;
-        }
-      }
-    } catch {
-      // Gracefully fall back to device Turkish speech synthesis
-    }
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    onEnd?.();
+    return;
   }
 
-  speakWithBrowserFallback(text, onEnd);
+  try {
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = 'tr-TR';
+
+    const animal = animalId ? ANIMALS.find((a) => a.id === animalId) : undefined;
+    utterance.pitch = animal?.voicePitch ?? 1.08;
+    utterance.rate = animal?.voiceRate ?? 0.95;
+
+    const voices = window.speechSynthesis.getVoices();
+    const turkishVoice =
+      voices.find((v) => v.lang.toLowerCase() === 'tr-tr') ??
+      voices.find((v) => v.lang.toLowerCase().startsWith('tr'));
+    if (turkishVoice) {
+      utterance.voice = turkishVoice;
+    }
+
+    utterance.onstart = () => onStart?.();
+    utterance.onend = () => onEnd?.();
+    utterance.onerror = () => onEnd?.();
+
+    onStart?.();
+    window.speechSynthesis.speak(utterance);
+  } catch {
+    onEnd?.();
+  }
 }

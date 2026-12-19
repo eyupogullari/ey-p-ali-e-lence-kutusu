@@ -16,7 +16,8 @@ export interface AnimalCharacter {
   bgClass: string;
   accentHex: string;
   ringFreqs: number[];
-  voiceName: 'Puck' | 'Kore' | 'Fenrir' | 'Zephyr' | 'Charon';
+  voicePitch: number;
+  voiceRate: number;
   quickPhrases: Record<AgeGroup, string[]>;
   fallbackEmoji: string;
 }
@@ -34,7 +35,8 @@ export const ANIMALS: AnimalCharacter[] = [
     bgClass: 'bg-[#FFF3CF]',
     accentHex: '#E8A317',
     ringFreqs: [523, 659],
-    voiceName: 'Puck',
+    voicePitch: 1.0,
+    voiceRate: 0.96,
     fallbackEmoji: '🦁',
     quickPhrases: {
       '0-1': ['Cee-ee Leo!', 'Kükre bakalım!'],
@@ -55,7 +57,8 @@ export const ANIMALS: AnimalCharacter[] = [
     bgClass: 'bg-[#E2F2FB]',
     accentHex: '#3B95D1',
     ringFreqs: [659, 784],
-    voiceName: 'Kore',
+    voicePitch: 1.32,
+    voiceRate: 0.98,
     fallbackEmoji: '🐱',
     quickPhrases: {
       '0-1': ['Miyav Pamuk!', 'Mır mır yap!'],
@@ -76,7 +79,8 @@ export const ANIMALS: AnimalCharacter[] = [
     bgClass: 'bg-[#DDF5EC]',
     accentHex: '#2FA37A',
     ringFreqs: [392, 523],
-    voiceName: 'Fenrir',
+    voicePitch: 0.85,
+    voiceRate: 0.92,
     fallbackEmoji: '🐘',
     quickPhrases: {
       '0-1': ['Püüt Dodo!', 'Cee-ee!'],
@@ -97,7 +101,8 @@ export const ANIMALS: AnimalCharacter[] = [
     bgClass: 'bg-[#FDE9DF]',
     accentHex: '#E8734A',
     ringFreqs: [587, 880],
-    voiceName: 'Zephyr',
+    voicePitch: 1.24,
+    voiceRate: 1.06,
     fallbackEmoji: '🐰',
     quickPhrases: {
       '0-1': ['Zıp zıp!', 'Cee-ee tavşan!'],
@@ -118,7 +123,8 @@ export const ANIMALS: AnimalCharacter[] = [
     bgClass: 'bg-[#FBF1D6]',
     accentHex: '#B67B3E',
     ringFreqs: [330, 440],
-    voiceName: 'Charon',
+    voicePitch: 0.78,
+    voiceRate: 0.88,
     fallbackEmoji: '🐻',
     quickPhrases: {
       '0-1': ['Sarılayım!', 'Nin-ni söyle!'],
@@ -139,7 +145,8 @@ export const ANIMALS: AnimalCharacter[] = [
     bgClass: 'bg-[#EEE9FA]',
     accentHex: '#6F58B8',
     ringFreqs: [494, 659],
-    voiceName: 'Kore',
+    voicePitch: 1.08,
+    voiceRate: 0.94,
     fallbackEmoji: '🦉',
     quickPhrases: {
       '0-1': ['Hu huu!', 'Bak yıldızlar!'],

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, PhoneOff, Send, Volume2, VolumeX } from 'lucide-react';
 import type { AgeGroup, AnimalCharacter } from '../data/animals';
 import { formatCallTimer } from '../game/gameLogic';
+import { askDualModeAI } from '../utils/aiMemory';
 import { AnimalAvatar } from './AnimalAvatar';
 import { speakText, stopAllSpeech } from '../utils/sound';
 
@@ -47,7 +48,7 @@ export function ActiveCallOverlay({
   const [isListening, setIsListening] = useState(false);
   const [speechSupported, setSpeechSupported] = useState(false);
   const [inputText, setInputText] = useState('');
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const [starAwarded, setStarAwarded] = useState(false);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const didGreetRef = useRef(false);
@@ -86,49 +87,38 @@ export function ActiveCallOverlay({
 
   const sendToAnimal = useCallback(
     async (text: string, isGreeting = false) => {
-      setErrorMsg(null);
+      setNoticeMsg(null);
       setLoading(true);
       const nextHistory = isGreeting ? [] : [...messages, { role: 'user' as const, text }];
       if (!isGreeting) {
         setMessages(nextHistory);
       }
 
-      try {
-        const res = await fetch('/api/animal-call', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            animalId: animal.id,
-            childName,
-            ageGroup,
-            isGreeting,
-            message: isGreeting ? '' : text,
-            history: messages.slice(-6),
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data?.error || 'Bağlantı kurulamadı.');
-        }
-        const reply = String(data.reply || '').trim();
-        setMessages([...nextHistory, { role: 'assistant', text: reply }]);
-        readAloud(reply);
+      const result = await askDualModeAI({
+        message: isGreeting ? '' : text,
+        childName,
+        ageGroup,
+        isGreeting,
+        history: messages.slice(-6),
+        animal: {
+          id: animal.id,
+          name: animal.name,
+          species: animal.species,
+          soundLabel: animal.soundLabel,
+          shortDesc: animal.shortDesc,
+        },
+      });
 
-        if (!isGreeting && !starAwarded) {
-          setStarAwarded(true);
-          onEarnStar();
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Şu an konuşulamıyor.';
-        setErrorMsg(msg);
-        if (isGreeting) {
-          setMessages([{ role: 'assistant', text: animal.greetingFallback }]);
-        }
-      } finally {
-        setLoading(false);
+      setMessages([...nextHistory, { role: 'assistant', text: result.reply }]);
+      setLoading(false);
+      readAloud(result.reply);
+
+      if (!isGreeting && !starAwarded) {
+        setStarAwarded(true);
+        onEarnStar();
       }
     },
-    [ageGroup, animal.greetingFallback, animal.id, childName, messages, onEarnStar, readAloud, starAwarded]
+    [ageGroup, animal.id, animal.name, animal.shortDesc, animal.soundLabel, animal.species, childName, messages, onEarnStar, readAloud, starAwarded]
   );
 
   useEffect(() => {
@@ -150,7 +140,7 @@ export function ActiveCallOverlay({
     };
     const Rec = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!Rec) {
-      setErrorMsg('Bu tarayıcıda mikrofon desteklenmiyor. Aşağıdaki düğmelere dokunarak konuşabilirsin.');
+      setNoticeMsg('Bu tarayıcıda mikrofon desteklenmiyor. Aşağıdaki düğmelere dokunarak konuşabilirsin.');
       return;
     }
 
@@ -170,7 +160,7 @@ export function ActiveCallOverlay({
     };
     recognition.onerror = () => {
       setIsListening(false);
-      setErrorMsg('Ses duyulamadı. Tekrar deneyin veya aşağıdaki düğmelere dokunun.');
+      setNoticeMsg('Ses duyulamadı. Tekrar deneyin veya aşağıdaki düğmelere dokunun.');
     };
     recognition.onend = () => {
       setIsListening(false);
@@ -269,9 +259,9 @@ export function ActiveCallOverlay({
           )}
         </div>
 
-        {errorMsg && (
-          <p role="alert" className="mt-3 text-sm font-bold text-[#D44139] text-center max-w-md">
-            {errorMsg}
+        {noticeMsg && (
+          <p role="status" className="mt-3 text-sm font-bold text-[#6E5B4C] text-center max-w-md">
+            {noticeMsg}
           </p>
         )}
 

@@ -273,7 +273,6 @@ function QuizGame({
   const speakHint = () => {
     speakText(`${target.soundLabel} ${target.soundHint}`, {
       enabled: voiceEnabled,
-      useGeminiTTS: false,
     });
   };
 
@@ -281,7 +280,6 @@ function QuizGame({
     if (voiceEnabled) {
       speakText(`${target.soundLabel} ${target.soundHint}`, {
         enabled: true,
-        useGeminiTTS: false,
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -538,7 +536,7 @@ function PuzzleGame({
 
   useEffect(() => {
     if (voiceEnabled) {
-      speakText(round.prompt, { enabled: true, useGeminiTTS: false });
+      speakText(round.prompt, { enabled: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [round.prompt]);
@@ -645,7 +643,7 @@ function CountingGame({
     setPopped(next);
     const word = getTurkishNumberWord(next.length);
     if (voiceEnabled) {
-      speakText(word, { enabled: true, useGeminiTTS: false });
+      speakText(word, { enabled: true });
     }
     if (next.length >= target) {
       setFinished(true);

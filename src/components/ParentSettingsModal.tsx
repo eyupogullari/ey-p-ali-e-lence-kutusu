@@ -1,7 +1,30 @@
 import { useState } from 'react';
-import { Bell, Lock, PhoneIncoming, RotateCcw, Volume2, X } from 'lucide-react';
+import {
+  Bell,
+  Database,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  PhoneIncoming,
+  RotateCcw,
+  Trash2,
+  Volume2,
+  X,
+} from 'lucide-react';
 import { ANIMALS, type AgeGroup, type AppSettings } from '../data/animals';
+import { OFFLINE_QA_BANK } from '../data/offlineKnowledge';
 import { AGE_PROFILES, verifyParentGate } from '../game/gameLogic';
+import {
+  clearApiKey,
+  clearSavedMemory,
+  deleteMemoryEntry,
+  loadApiKey,
+  loadSavedMemory,
+  saveApiKey,
+  testGeminiApiKey,
+  type SavedMemoryEntry,
+} from '../utils/aiMemory';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface ParentSettingsModalProps {
@@ -35,16 +58,55 @@ export function ParentSettingsModal({
   const [gateError, setGateError] = useState(false);
   const [draft, setDraft] = useState<AppSettings>({ ...settings });
 
+  // Parent-only Gemini API key state (never shown on child screens)
+  const [apiKeyInput, setApiKeyInput] = useState<string>(() => loadApiKey());
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [testingKey, setTestingKey] = useState(false);
+  const [keyStatus, setKeyStatus] = useState<{ ok: boolean; message: string } | null>(null);
+
+  // Parent-only localStorage Q&A memory state
+  const [memoryEntries, setMemoryEntries] = useState<SavedMemoryEntry[]>(() => loadSavedMemory());
+  const [showMemoryList, setShowMemoryList] = useState(false);
+
   const handleGateChoice = (answer: number) => {
     if (verifyParentGate(2, 3, answer)) {
       setUnlocked(true);
       setGateError(false);
+      setMemoryEntries(loadSavedMemory());
+      setApiKeyInput(loadApiKey());
     } else {
       setGateError(true);
     }
   };
 
+  const handleTestKey = async () => {
+    setTestingKey(true);
+    setKeyStatus(null);
+    const result = await testGeminiApiKey(apiKeyInput);
+    setKeyStatus(result);
+    if (result.ok) {
+      saveApiKey(apiKeyInput);
+    }
+    setTestingKey(false);
+  };
+
+  const handleRemoveKey = () => {
+    clearApiKey();
+    setApiKeyInput('');
+    setKeyStatus({ ok: true, message: 'API anahtarı silindi. Uygulama çevrimdışı hafıza ile çalışır.' });
+  };
+
+  const handleDeleteMemory = (id: string) => {
+    setMemoryEntries(deleteMemoryEntry(id));
+  };
+
+  const handleClearMemory = () => {
+    clearSavedMemory();
+    setMemoryEntries([]);
+  };
+
   const handleSave = () => {
+    saveApiKey(apiKeyInput);
     onSave({
       ...draft,
       childName: draft.childName.trim() || 'Eyüp Ali',
@@ -80,7 +142,7 @@ export function ParentSettingsModal({
             <div>
               <h3 className="font-display text-xl font-bold text-[#3B2B1F]">Ebeveyn Kontrolü</h3>
               <p className="text-sm text-[#6E5B4C] mt-1">
-                Ayarlara girmek için küçük işlemi yanıtlayın:
+                Ayarlara, API anahtarına ve hafıza yönetimine girmek için işlemi yanıtlayın:
               </p>
               <p className="font-display text-3xl font-bold text-[#3B2B1F] mt-3">2 + 3 = ?</p>
             </div>
@@ -215,6 +277,7 @@ export function ParentSettingsModal({
               <button
                 type="button"
                 onClick={() => {
+                  saveApiKey(apiKeyInput);
                   onSave(draft);
                   onClose();
                   onTriggerRingNow();
@@ -224,6 +287,130 @@ export function ParentSettingsModal({
                 <PhoneIncoming className="w-5 h-5" />
                 <span>Telefonu Şimdi Çaldır</span>
               </button>
+            </div>
+
+            {/* Parent-only Gemini API Key (optional for live mode) */}
+            <div className="pt-4 border-t-2 border-[#ECE2D2] space-y-3">
+              <div className="flex items-start gap-2.5">
+                <KeyRound className="w-5 h-5 text-[#6F58B8] mt-0.5 shrink-0" />
+                <div>
+                  <label htmlFor="gemini-api-key-input" className="block text-sm font-bold text-[#3B2B1F]">
+                    Gemini API Anahtarı (İsteğe Bağlı)
+                  </label>
+                  <p className="text-xs text-[#6E5B4C] mt-0.5 leading-snug">
+                    Anahtar gerekmez: uygulama internetteyken ücretsiz Türkçe Vikipedi'den öğrenip hafızaya kaydeder. İsterseniz kendi Gemini anahtarınızı girerek sohbeti kişiselleştirebilirsiniz (yalnızca bu cihazda saklanır).
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <input
+                  id="gemini-api-key-input"
+                  type={showApiKey ? 'text' : 'password'}
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  placeholder="AIza..."
+                  className="flex-1 min-h-[46px] rounded-2xl border-2 border-[#ECE2D2] bg-[#FAF6EF] px-3 text-sm font-mono text-[#3B2B1F] focus:outline-none focus:border-[#6F58B8]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowApiKey((v) => !v)}
+                  aria-label={showApiKey ? 'Anahtarı gizle' : 'Anahtarı göster'}
+                  className="min-w-[46px] min-h-[46px] rounded-2xl border-2 border-[#ECE2D2] bg-white flex items-center justify-center text-[#6E5B4C] cursor-pointer"
+                >
+                  {showApiKey ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleTestKey}
+                  disabled={testingKey || !apiKeyInput.trim()}
+                  className="min-h-[44px] px-4 rounded-2xl bg-[#EEE9FA] text-[#553D9E] font-bold text-sm disabled:opacity-45 cursor-pointer"
+                >
+                  {testingKey ? 'Test ediliyor...' : 'Anahtarı Test Et'}
+                </button>
+                {apiKeyInput.trim() && (
+                  <button
+                    type="button"
+                    onClick={handleRemoveKey}
+                    className="min-h-[44px] px-4 rounded-2xl border-2 border-[#ECE2D2] text-[#D44139] font-bold text-sm cursor-pointer"
+                  >
+                    Anahtarı Sil
+                  </button>
+                )}
+              </div>
+
+              {keyStatus && (
+                <p
+                  role="status"
+                  className={`text-xs font-bold ${keyStatus.ok ? 'text-[#25803D]' : 'text-[#D44139]'}`}
+                >
+                  {keyStatus.message}
+                </p>
+              )}
+            </div>
+
+            {/* Parent-only Local Q&A Memory Management */}
+            <div className="pt-4 border-t-2 border-[#ECE2D2] space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <Database className="w-5 h-5 text-[#2B8CEE]" />
+                  <div>
+                    <p className="text-sm font-bold text-[#3B2B1F]">Soru-Cevap Hafızası</p>
+                    <p className="text-xs text-[#6E5B4C] tabular-nums">
+                      {OFFLINE_QA_BANK.length} hazır · {memoryEntries.length} öğrenilen kayıt
+                    </p>
+                  </div>
+                </div>
+                {memoryEntries.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowMemoryList((v) => !v)}
+                    className="min-h-[44px] px-3 text-xs font-bold text-[#2B8CEE] hover:underline cursor-pointer"
+                  >
+                    {showMemoryList ? 'Gizle' : 'Kayıtları gör'}
+                  </button>
+                )}
+              </div>
+
+              {showMemoryList && memoryEntries.length > 0 && (
+                <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                  {memoryEntries.map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="rounded-2xl bg-[#FAF6EF] border border-[#ECE2D2] p-3 flex items-start justify-between gap-2"
+                    >
+                      <div className="min-w-0 text-xs">
+                        <p className="font-bold text-[#3B2B1F] truncate">{entry.question}</p>
+                        <p className="text-[#6E5B4C] line-clamp-2 mt-0.5">{entry.answer}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteMemory(entry.id)}
+                        aria-label={`${entry.question} kaydını sil`}
+                        className="min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center text-[#D44139] hover:bg-white cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {memoryEntries.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleClearMemory}
+                  className="inline-flex items-center gap-1.5 text-xs font-bold text-[#D44139] hover:underline min-h-[44px] cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>Öğrenilen hafızayı temizle</span>
+                </button>
+              )}
             </div>
 
             {/* Sound & Voice toggles */}
@@ -280,6 +467,7 @@ export function ParentSettingsModal({
               <button
                 type="button"
                 onClick={() => {
+                  saveApiKey(apiKeyInput);
                   onReplayOnboarding();
                   onClose();
                 }}
