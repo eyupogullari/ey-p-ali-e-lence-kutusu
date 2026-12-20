@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw, Sparkles, X } from 'lucide-react';
 import { registerSW } from 'virtual:pwa-register';
 import {
   applyInstantSWUpdate,
+  checkRemoteBuildUpdate,
+  getCurrentBuildId,
   safeCheckRegistrationUpdate,
   shouldTriggerBackgroundCheck,
   SW_UPDATE_INTERVAL_MS,
@@ -10,11 +12,58 @@ import {
 
 export const SW_UPDATE_PREVIEW_EVENT = 'eyup-ali-sw-update-available';
 
+export async function runManualUpdateCheck(): Promise<{ hasUpdate: boolean; message: string }> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      hasUpdate: false,
+      message: 'Güncelleme kontrolü için internet bağlantısı gerekiyor.',
+    };
+  }
+  const currentBuild = getCurrentBuildId();
+  let swHasWaiting = false;
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg) {
+        await safeCheckRegistrationUpdate(reg);
+        if (reg.waiting || reg.installing) {
+          swHasWaiting = true;
+        }
+      }
+    } catch {
+      // Ignore SW check error and rely on version.json
+    }
+  }
+  const remote = await checkRemoteBuildUpdate(currentBuild);
+  if (remote.hasUpdate || swHasWaiting) {
+    window.dispatchEvent(new CustomEvent(SW_UPDATE_PREVIEW_EVENT, { detail: { remoteBuildId: remote.remoteBuildId } }));
+    return {
+      hasUpdate: true,
+      message: 'Yeni sürüm bulundu! Güncelleme penceresi açıldı.',
+    };
+  }
+  return {
+    hasUpdate: false,
+    message: `Uygulama güncel! (${currentBuild})`,
+  };
+}
+
 export function UpdatePromptModal() {
   const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [remoteBuildId, setRemoteBuildId] = useState<string | undefined>(undefined);
   const [updating, setUpdating] = useState(false);
   const updateSWRef = useRef<((reloadPage?: boolean) => Promise<void>) | null>(null);
   const registrationRef = useRef<ServiceWorkerRegistration | null>(null);
+  const dismissedForBuildRef = useRef<string | null>(null);
+
+  const checkAllSources = useCallback(async () => {
+    await safeCheckRegistrationUpdate(registrationRef.current);
+    const remote = await checkRemoteBuildUpdate(getCurrentBuildId());
+    if (remote.hasUpdate && dismissedForBuildRef.current !== (remote.remoteBuildId ?? 'sw')) {
+      setRemoteBuildId(remote.remoteBuildId);
+      setUpdateAvailable(true);
+    }
+  }, []);
 
   useEffect(() => {
     let intervalId: number | undefined;
@@ -23,49 +72,61 @@ export function UpdatePromptModal() {
       const updateSW = registerSW({
         immediate: true,
         onNeedRefresh() {
-          setUpdateAvailable(true);
+          if (dismissedForBuildRef.current !== 'sw') {
+            setUpdateAvailable(true);
+          }
         },
         onRegisteredSW(_swUrl, registration) {
           registrationRef.current = registration ?? null;
           if (!registration) return;
 
-          // Check right after app launch
-          void safeCheckRegistrationUpdate(registration);
+          void checkAllSources();
 
-          // Check periodically in the background
           intervalId = window.setInterval(() => {
-            void safeCheckRegistrationUpdate(registration);
+            void checkAllSources();
           }, SW_UPDATE_INTERVAL_MS);
         },
       });
       updateSWRef.current = updateSW;
     }
 
+    // Always run uncached version.json check right on launch even if SW is missing/stale
+    void checkAllSources();
+
     const handleVisibilityChange = () => {
       if (shouldTriggerBackgroundCheck(document.visibilityState)) {
-        void safeCheckRegistrationUpdate(registrationRef.current);
+        void checkAllSources();
       }
     };
 
-    const handleOnline = () => {
-      void safeCheckRegistrationUpdate(registrationRef.current);
+    const handleFocusOrShow = () => {
+      void checkAllSources();
     };
 
-    const handlePreviewEvent = () => {
+    const handlePreviewEvent = (event: Event) => {
+      const custom = event as CustomEvent<{ remoteBuildId?: string }>;
+      if (custom?.detail?.remoteBuildId) {
+        setRemoteBuildId(custom.detail.remoteBuildId);
+      }
+      dismissedForBuildRef.current = null;
       setUpdateAvailable(true);
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('online', handleOnline);
+    window.addEventListener('focus', handleFocusOrShow);
+    window.addEventListener('pageshow', handleFocusOrShow);
+    window.addEventListener('online', handleFocusOrShow);
     window.addEventListener(SW_UPDATE_PREVIEW_EVENT, handlePreviewEvent);
 
     return () => {
       if (intervalId !== undefined) window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('focus', handleFocusOrShow);
+      window.removeEventListener('pageshow', handleFocusOrShow);
+      window.removeEventListener('online', handleFocusOrShow);
       window.removeEventListener(SW_UPDATE_PREVIEW_EVENT, handlePreviewEvent);
     };
-  }, []);
+  }, [checkAllSources]);
 
   if (!updateAvailable) return null;
 
@@ -74,7 +135,13 @@ export function UpdatePromptModal() {
     setUpdating(true);
     await applyInstantSWUpdate({
       updateSW: updateSWRef.current ?? undefined,
+      versionTag: remoteBuildId,
     });
+  };
+
+  const handleDismiss = () => {
+    dismissedForBuildRef.current = remoteBuildId ?? 'sw';
+    setUpdateAvailable(false);
   };
 
   return (
@@ -89,7 +156,7 @@ export function UpdatePromptModal() {
           <button
             type="button"
             disabled={updating}
-            onClick={() => setUpdateAvailable(false)}
+            onClick={handleDismiss}
             aria-label="Güncelleme penceresini kapat"
             className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-[#6E5B4C] hover:bg-[#FAF6EF] cursor-pointer disabled:opacity-40"
           >
@@ -126,7 +193,7 @@ export function UpdatePromptModal() {
           <button
             type="button"
             disabled={updating}
-            onClick={() => setUpdateAvailable(false)}
+            onClick={handleDismiss}
             className="w-full min-h-[46px] rounded-2xl bg-[#FAF6EF] border-2 border-[#ECE2D2] font-display text-sm font-bold text-[#6E5B4C] hover:text-[#3B2B1F] cursor-pointer disabled:opacity-50"
           >
             Daha Sonra

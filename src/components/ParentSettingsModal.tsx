@@ -8,6 +8,7 @@ import {
   KeyRound,
   Lock,
   PhoneIncoming,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Trash2,
@@ -25,12 +26,15 @@ import {
   detectProviderFromKey,
   loadAIConfig,
   loadSavedMemory,
+  sanitizeApiKey,
   saveAIConfig,
   testAIProviderConfig,
   type AIProviderConfig,
   type SavedMemoryEntry,
 } from '../utils/aiMemory';
+import { getCurrentBuildId } from '../utils/swUpdate';
 import { PWAInstallButton } from './PWAInstallButton';
+import { runManualUpdateCheck } from './UpdatePromptModal';
 
 interface ParentSettingsModalProps {
   settings: AppSettings;
@@ -81,6 +85,10 @@ export function ParentSettingsModal({
   const [memoryEntries, setMemoryEntries] = useState<SavedMemoryEntry[]>(() => loadSavedMemory());
   const [showMemoryList, setShowMemoryList] = useState(false);
 
+  // Manual update check state for parents on phones
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateCheckStatus, setUpdateCheckStatus] = useState<{ hasUpdate: boolean; message: string } | null>(null);
+
   const detectedProvider = detectProviderFromKey(aiConfig.apiKey);
 
   const handleGateChoice = (answer: number) => {
@@ -95,19 +103,29 @@ export function ParentSettingsModal({
   };
 
   const handleApiKeyChange = (value: string) => {
-    setAiConfig(buildConfigFromApiKey(value));
+    setAiConfig(buildConfigFromApiKey(sanitizeApiKey(value)));
     setKeyStatus(null);
   };
 
   const handleTestKey = async () => {
     setTestingKey(true);
     setKeyStatus(null);
-    const result = await testAIProviderConfig(aiConfig);
+    const cleaned = buildConfigFromApiKey(aiConfig.apiKey);
+    setAiConfig(cleaned);
+    const result = await testAIProviderConfig(cleaned);
     setKeyStatus(result);
     if (result.ok) {
-      saveAIConfig(aiConfig);
+      saveAIConfig(cleaned);
     }
     setTestingKey(false);
+  };
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateCheckStatus(null);
+    const result = await runManualUpdateCheck();
+    setUpdateCheckStatus(result);
+    setCheckingUpdate(false);
   };
 
   const handleRemoveKey = () => {
@@ -560,6 +578,33 @@ export function ParentSettingsModal({
 
             {/* Android PWA Install */}
             <PWAInstallButton />
+
+            {/* Manual App Update Check */}
+            <div className="pt-4 border-t-2 border-[#ECE2D2] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-sm font-bold text-[#3B2B1F]">Uygulama Sürümü</p>
+                  <p className="text-xs text-[#6E5B4C] font-mono">{getCurrentBuildId()}</p>
+                </div>
+                <button
+                  type="button"
+                  disabled={checkingUpdate}
+                  onClick={handleCheckUpdate}
+                  className="min-h-[44px] px-4 rounded-2xl bg-[#E9F7EC] border-2 border-[#B8E6C1] text-[#25803D] font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-4 h-4 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                  <span>{checkingUpdate ? 'Kontrol ediliyor...' : 'Güncellemeleri Kontrol Et'}</span>
+                </button>
+              </div>
+              {updateCheckStatus && (
+                <p
+                  role="status"
+                  className={`text-xs font-bold ${updateCheckStatus.hasUpdate ? 'text-[#25803D]' : 'text-[#6E5B4C]'}`}
+                >
+                  {updateCheckStatus.message}
+                </p>
+              )}
+            </div>
 
             {/* Utilities */}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t-2 border-[#ECE2D2]">

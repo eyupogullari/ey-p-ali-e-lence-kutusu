@@ -288,9 +288,10 @@ test('askDualModeAI auto-routes Gemini AIza, Anthropic sk-ant-, and Groq gsk_ ke
     const url = String(input);
     assert.equal(
       url,
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=AIzaSyFake123'
     );
-    assert.equal((init?.headers as Record<string, string>)?.['x-goog-api-key'], 'AIzaSyFake123');
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.generationConfig?.thinkingConfig?.thinkingBudget, 0);
     return new Response(
       JSON.stringify({
         candidates: [
@@ -349,3 +350,51 @@ test('askDualModeAI auto-routes Gemini AIza, Anthropic sk-ant-, and Groq gsk_ ke
   assert.equal(groqRes.source, 'groq');
   assert.equal(groqRes.visual.label, 'YILDIZ');
 });
+
+test('sanitizeApiKey strips mobile whitespace/zero-width chars and testAIProviderConfig reports real errors', async () => {
+  const { sanitizeApiKey, testAIProviderConfig, buildConfigFromApiKey, AIRequestError, formatAIErrorForParent } =
+    await import('./aiMemory');
+
+  assert.equal(sanitizeApiKey('  AIzaSy\n123\u200B456  '), 'AIzaSy123456');
+
+  // NVIDIA CORS error explains browser CORS limit instead of blaming internet
+  const nvidiaCorsMsg = formatAIErrorForParent(new TypeError('Failed to fetch'), 'nvidia');
+  assert.match(nvidiaCorsMsg, /CORS/i);
+  assert.match(nvidiaCorsMsg, /NVIDIA/i);
+
+  // HTTP 401/403 reports invalid key
+  const authMsg = formatAIErrorForParent(new AIRequestError('http', 'HTTP 401', { status: 401 }), 'gemini');
+  assert.match(authMsg, /401/);
+  assert.match(authMsg, /geçersiz/i);
+
+  // HTTP 429 reports quota/rate limit
+  const quotaMsg = formatAIErrorForParent(new AIRequestError('http', 'HTTP 429', { status: 429 }), 'gemini');
+  assert.match(quotaMsg, /429/);
+
+  // Gemini 404 falls back automatically to gemini-2.0-flash and succeeds
+  const calledUrls: string[] = [];
+  const fallbackFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    calledUrls.push(url);
+    if (url.includes('gemini-2.5-flash')) {
+      return new Response(JSON.stringify({ error: { message: 'Model not found' } }), { status: 404 });
+    }
+    return new Response(
+      JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Merhaba!' }] } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const testResult = await testAIProviderConfig(buildConfigFromApiKey('AIzaSyKey404'), fallbackFetch);
+  assert.equal(testResult.ok, true);
+  assert.equal(calledUrls.length, 2);
+  assert.ok(calledUrls[1].includes('gemini-2.0-flash'));
+
+  // HTTP 403 surfaces clear error message through testAIProviderConfig
+  const forbiddenFetch = (async () =>
+    new Response(JSON.stringify({ error: { message: 'API key not valid' } }), { status: 403 })) as typeof fetch;
+  const badResult = await testAIProviderConfig(buildConfigFromApiKey('AIzaSyBadKey'), forbiddenFetch);
+  assert.equal(badResult.ok, false);
+  assert.match(badResult.message, /403/);
+});
+

@@ -105,8 +105,12 @@ const KEY_DETECTION_ORDER: AIProviderId[] = [
   'openai',
 ];
 
+export function sanitizeApiKey(raw: string): string {
+  return raw.replace(/[\s\u200B-\u200D\uFEFF]+/g, '');
+}
+
 export function detectProviderFromKey(apiKey: string): DetectedAIProvider | null {
-  const trimmed = apiKey.trim();
+  const trimmed = sanitizeApiKey(apiKey);
   if (!trimmed) return null;
   for (const id of KEY_DETECTION_ORDER) {
     const meta = AI_PROVIDERS.find((p) => p.id === id);
@@ -594,7 +598,7 @@ export function getDefaultAIConfig(provider: AIProviderId = 'gemini'): AIProvide
 }
 
 export function buildConfigFromApiKey(apiKey: string): AIProviderConfig {
-  const cleanedKey = apiKey.trim();
+  const cleanedKey = sanitizeApiKey(apiKey);
   const detected = detectProviderFromKey(cleanedKey);
   if (detected) {
     const meta = getProviderMeta(detected.provider);
@@ -822,6 +826,142 @@ function extractTextFromAnthropic(payload: unknown): string {
     .trim();
 }
 
+export class AIRequestError extends Error {
+  kind: 'http' | 'cors_or_network' | 'timeout' | 'empty';
+  status?: number;
+  detail?: string;
+
+  constructor(
+    kind: 'http' | 'cors_or_network' | 'timeout' | 'empty',
+    message: string,
+    options: { status?: number; detail?: string } = {}
+  ) {
+    super(message);
+    this.name = 'AIRequestError';
+    this.kind = kind;
+    this.status = options.status;
+    this.detail = options.detail;
+  }
+}
+
+async function readErrorDetail(res: Response): Promise<string> {
+  try {
+    const text = await res.text();
+    if (!text) return '';
+    try {
+      const json = JSON.parse(text) as { error?: { message?: string } | string; message?: string };
+      if (typeof json.error === 'string') return json.error.slice(0, 140);
+      if (json.error && typeof json.error === 'object' && typeof json.error.message === 'string') {
+        return json.error.message.slice(0, 140);
+      }
+      if (typeof json.message === 'string') return json.message.slice(0, 140);
+    } catch {
+      return text.slice(0, 140).trim();
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+function classifyFetchError(err: unknown): AIRequestError {
+  if (err instanceof AIRequestError) return err;
+  if (err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError') {
+    return new AIRequestError('timeout', 'Request timed out');
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return new AIRequestError('cors_or_network', msg, { detail: msg });
+}
+
+export function formatAIErrorForParent(err: unknown, provider: AIProviderId): string {
+  const meta = getProviderMeta(provider);
+  const classified = classifyFetchError(err);
+
+  if (classified.kind === 'timeout') {
+    return 'Yanıt süresi doldu (12 sn). Bağlantınız yavaş olabilir, tekrar deneyin.';
+  }
+  if (classified.kind === 'empty') {
+    return `${meta.label} boş yanıt döndürdü. Lütfen tekrar deneyin.`;
+  }
+  if (classified.kind === 'http') {
+    const s = classified.status;
+    if (s === 401 || s === 403) {
+      return `${meta.label} anahtarı geçersiz veya yetkisiz (HTTP ${s}). Anahtarı eksik kopyalamadığınızdan emin olun.`;
+    }
+    if (s === 404) {
+      return `${meta.label} modeli bulunamadı (HTTP 404). Anahtarınızla bu modele erişim olmayabilir.`;
+    }
+    if (s === 429) {
+      return `${meta.label} kota veya hız sınırına ulaşıldı (HTTP 429). Biraz bekleyip tekrar deneyin.`;
+    }
+    const detail = classified.detail ? ` (${classified.detail})` : '';
+    return `${meta.label} isteği reddetti (HTTP ${s ?? '?'})${detail}.`;
+  }
+
+  // cors_or_network
+  if (provider === 'nvidia') {
+    return 'Tarayıcı güvenlik (CORS) kısıtı nedeniyle NVIDIA NIM anahtarı doğrudan telefondan çalışmaz. Google Gemini (AIza...), OpenRouter (sk-or-...) veya Anthropic (sk-ant-...) kullanabilirsiniz.';
+  }
+  if (provider === 'openai' || provider === 'groq') {
+    return `Tarayıcı güvenlik (CORS) veya ağ engeli nedeniyle ${meta.label} bağlantısı kurulamadı. Google Gemini (AIza...) anahtarı telefondan doğrudan çalışır.`;
+  }
+  return `${meta.label} sunucusuna ulaşılamadı. Tarayıcı eklentisi, reklam engelleyici veya ağ kısıtı olabilir.`;
+}
+
+async function sendGeminiGenerateContent(params: {
+  apiKey: string;
+  model: string;
+  systemInstruction: string;
+  prompt: string;
+  includeThinkingBudget: boolean;
+  fetchImpl?: typeof fetch;
+}): Promise<string> {
+  const fetchFn = params.fetchImpl ?? fetch;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
+  const modelId = encodeURIComponent(params.model);
+  const url = `${GEMINI_API_BASE_URL}/${modelId}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
+  const generationConfig: Record<string, unknown> = params.includeThinkingBudget
+    ? { maxOutputTokens: 256, temperature: 0.65, thinkingConfig: { thinkingBudget: 0 } }
+    : { maxOutputTokens: 512, temperature: 0.65 };
+
+  try {
+    let res: Response;
+    try {
+      res = await fetchFn(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: params.systemInstruction }],
+          },
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: params.prompt }],
+            },
+          ],
+          generationConfig,
+        }),
+        signal: controller?.signal,
+      });
+    } catch (err) {
+      throw classifyFetchError(err);
+    }
+
+    if (!res.ok) {
+      const detail = await readErrorDetail(res);
+      throw new AIRequestError('http', `HTTP ${res.status}`, { status: res.status, detail });
+    }
+    const data = await res.json();
+    const reply = extractTextFromGeminiContent(data) || extractTextFromInteraction(data);
+    if (!reply) throw new AIRequestError('empty', 'Empty reply');
+    return reply;
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
 async function callGeminiDirect(params: {
   apiKey: string;
   model: string;
@@ -829,41 +969,46 @@ async function callGeminiDirect(params: {
   prompt: string;
   fetchImpl?: typeof fetch;
 }): Promise<string> {
-  const fetchFn = params.fetchImpl ?? fetch;
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
-  const modelId = encodeURIComponent(params.model || 'gemini-2.5-flash');
+  const primaryModel = params.model || 'gemini-2.5-flash';
+  const useThinkingZero = primaryModel.includes('2.5');
   try {
-    const res = await fetchFn(`${GEMINI_API_BASE_URL}/${modelId}:generateContent`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': params.apiKey,
-      },
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: params.systemInstruction }],
-        },
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: params.prompt }],
-          },
-        ],
-        generationConfig: {
-          maxOutputTokens: 200,
-          temperature: 0.65,
-        },
-      }),
-      signal: controller?.signal,
+    return await sendGeminiGenerateContent({
+      apiKey: params.apiKey,
+      model: primaryModel,
+      systemInstruction: params.systemInstruction,
+      prompt: params.prompt,
+      includeThinkingBudget: useThinkingZero,
+      fetchImpl: params.fetchImpl,
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    const reply = extractTextFromGeminiContent(data) || extractTextFromInteraction(data);
-    if (!reply) throw new Error('Empty reply');
-    return reply;
-  } finally {
-    if (timeout) clearTimeout(timeout);
+  } catch (err) {
+    const classified = classifyFetchError(err);
+    // Retry once without thinkingConfig if provider rejects that field (HTTP 400) or returned empty text
+    if (
+      useThinkingZero &&
+      ((classified.kind === 'http' && classified.status === 400 && /thinking/i.test(classified.detail ?? '')) ||
+        classified.kind === 'empty')
+    ) {
+      return sendGeminiGenerateContent({
+        apiKey: params.apiKey,
+        model: primaryModel,
+        systemInstruction: params.systemInstruction,
+        prompt: params.prompt,
+        includeThinkingBudget: false,
+        fetchImpl: params.fetchImpl,
+      });
+    }
+    // Fallback to gemini-2.0-flash if gemini-2.5-flash returns 404 for this key/region
+    if (classified.kind === 'http' && classified.status === 404 && primaryModel !== 'gemini-2.0-flash') {
+      return sendGeminiGenerateContent({
+        apiKey: params.apiKey,
+        model: 'gemini-2.0-flash',
+        systemInstruction: params.systemInstruction,
+        prompt: params.prompt,
+        includeThinkingBudget: false,
+        fetchImpl: params.fetchImpl,
+      });
+    }
+    throw classified;
   }
 }
 
@@ -878,26 +1023,34 @@ async function callAnthropicDirect(params: {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
   try {
-    const res = await fetchFn(ANTHROPIC_MESSAGES_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': params.apiKey,
-        'anthropic-version': '2023-06-01',
-        'anthropic-dangerous-direct-browser-access': 'true',
-      },
-      body: JSON.stringify({
-        model: params.model || 'claude-3-5-haiku-latest',
-        max_tokens: 180,
-        system: params.systemInstruction,
-        messages: [{ role: 'user', content: params.prompt }],
-      }),
-      signal: controller?.signal,
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    let res: Response;
+    try {
+      res = await fetchFn(ANTHROPIC_MESSAGES_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': params.apiKey,
+          'anthropic-version': '2023-06-01',
+          'anthropic-dangerous-direct-browser-access': 'true',
+        },
+        body: JSON.stringify({
+          model: params.model || 'claude-3-5-haiku-latest',
+          max_tokens: 180,
+          system: params.systemInstruction,
+          messages: [{ role: 'user', content: params.prompt }],
+        }),
+        signal: controller?.signal,
+      });
+    } catch (err) {
+      throw classifyFetchError(err);
+    }
+    if (!res.ok) {
+      const detail = await readErrorDetail(res);
+      throw new AIRequestError('http', `HTTP ${res.status}`, { status: res.status, detail });
+    }
     const data = await res.json();
     const reply = extractTextFromAnthropic(data);
-    if (!reply) throw new Error('Empty reply');
+    if (!reply) throw new AIRequestError('empty', 'Empty reply');
     return reply;
   } finally {
     if (timeout) clearTimeout(timeout);
@@ -914,33 +1067,41 @@ async function callOpenAICompatibleDirect(params: {
   fetchImpl?: typeof fetch;
 }): Promise<string> {
   const endpoint = buildChatCompletionsUrl(params.provider, params.customBaseUrl);
-  if (!endpoint) throw new Error('Invalid endpoint URL');
+  if (!endpoint) throw new AIRequestError('http', 'Invalid endpoint URL', { status: 400 });
   const fetchFn = params.fetchImpl ?? fetch;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
   try {
     const meta = getProviderMeta(params.provider);
-    const res = await fetchFn(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${params.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: params.model || meta.defaultModel,
-        messages: [
-          { role: 'system', content: params.systemInstruction },
-          { role: 'user', content: params.prompt },
-        ],
-        max_tokens: 180,
-        temperature: 0.65,
-      }),
-      signal: controller?.signal,
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    let res: Response;
+    try {
+      res = await fetchFn(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: params.model || meta.defaultModel,
+          messages: [
+            { role: 'system', content: params.systemInstruction },
+            { role: 'user', content: params.prompt },
+          ],
+          max_tokens: 180,
+          temperature: 0.65,
+        }),
+        signal: controller?.signal,
+      });
+    } catch (err) {
+      throw classifyFetchError(err);
+    }
+    if (!res.ok) {
+      const detail = await readErrorDetail(res);
+      throw new AIRequestError('http', `HTTP ${res.status}`, { status: res.status, detail });
+    }
     const data = await res.json();
     const reply = extractTextFromChatCompletion(data);
-    if (!reply) throw new Error('Empty reply');
+    if (!reply) throw new AIRequestError('empty', 'Empty reply');
     return reply;
   } finally {
     if (timeout) clearTimeout(timeout);
@@ -983,9 +1144,10 @@ async function callConfiguredProvider(params: {
 }
 
 export async function testAIProviderConfig(
-  config: AIProviderConfig
+  config: AIProviderConfig,
+  fetchImpl?: typeof fetch
 ): Promise<{ ok: boolean; message: string }> {
-  const cleanedKey = config.apiKey.trim();
+  const cleanedKey = sanitizeApiKey(config.apiKey);
   if (!cleanedKey) {
     return { ok: false, message: 'Lütfen önce geçerli bir API anahtarı girin.' };
   }
@@ -1000,21 +1162,22 @@ export async function testAIProviderConfig(
   if (resolvedConfig.provider === 'custom' && !buildChatCompletionsUrl('custom', resolvedConfig.customBaseUrl)) {
     return { ok: false, message: 'Özel API adresi https:// ile başlamalıdır.' };
   }
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return { ok: false, message: 'Test için internet bağlantısı gerekiyor.' };
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { ok: false, message: 'Telefon internete bağlı görünmüyor. Wi-Fi veya mobil veriyi kontrol edin.' };
   }
   try {
     await callConfiguredProvider({
       config: resolvedConfig,
-      systemInstruction: 'Sadece "Merhaba!" yaz.',
-      prompt: 'Test',
+      systemInstruction: 'Sadece Merhaba yaz.',
+      prompt: 'Merhaba',
+      fetchImpl,
     });
     const meta = getProviderMeta(resolvedConfig.provider);
     return { ok: true, message: `${meta.label} (${resolvedConfig.model}) bağlantısı başarılı!` };
-  } catch {
+  } catch (err) {
     return {
       ok: false,
-      message: 'Bağlantı doğrulanamadı. Anahtarı ve internet bağlantınızı kontrol edin.',
+      message: formatAIErrorForParent(err, resolvedConfig.provider),
     };
   }
 }
