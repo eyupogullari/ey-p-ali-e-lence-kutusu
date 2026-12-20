@@ -7,6 +7,9 @@ import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
   return {
+    build: {
+    target: 'es2015',
+  },
     plugins: [
       react(),
       tailwindcss(),
