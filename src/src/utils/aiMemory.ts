@@ -1,0 +1,1023 @@
+import type { AgeGroup } from '../data/animals';
+import {
+  ANIMAL_OFFLINE_REPLIES,
+  OFFLINE_QA_BANK,
+  pickRandom,
+  type OfflineQAEntry,
+} from '../data/offlineKnowledge';
+
+import {
+  isSafeImageUrl,
+  resolveVisualBadge,
+  type VisualBadge,
+} from './visualCards';
+
+export type AIProviderId = 'gemini' | 'openai' | 'nvidia' | 'custom';
+
+export interface AIProviderMeta {
+  id: AIProviderId;
+  label: string;
+  defaultModel: string;
+  endpointLabel: string;
+  defaultBaseUrl: string;
+  keyPlaceholder: string;
+}
+
+export const AI_PROVIDERS: AIProviderMeta[] = [
+  {
+    id: 'gemini',
+    label: 'Google Gemini',
+    defaultModel: 'gemini-helium',
+    endpointLabel: 'Google Gemini Interactions API',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    keyPlaceholder: 'AIza...',
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI (ChatGPT)',
+    defaultModel: 'gpt-4o-mini',
+    endpointLabel: 'OpenAI Chat Completions API',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    keyPlaceholder: 'sk-...',
+  },
+  {
+    id: 'nvidia',
+    label: 'NVIDIA API',
+    defaultModel: 'meta/llama-3.1-8b-instruct',
+    endpointLabel: 'NVIDIA NIM API',
+    defaultBaseUrl: 'https://integrate.api.nvidia.com/v1',
+    keyPlaceholder: 'nvapi-...',
+  },
+  {
+    id: 'custom',
+    label: 'OpenRouter / Özel Uyumlu API',
+    defaultModel: 'google/gemini-2.0-flash-001',
+    endpointLabel: 'OpenAI uyumlu Base URL',
+    defaultBaseUrl: 'https://openrouter.ai/api/v1',
+    keyPlaceholder: 'sk-or-...',
+  },
+];
+
+export interface AIProviderConfig {
+  provider: AIProviderId;
+  apiKey: string;
+  model: string;
+  customBaseUrl: string;
+}
+
+export interface SavedMemoryEntry {
+  id: string;
+  question: string;
+  answer: string;
+  ageGroup: AgeGroup;
+  animalId?: string;
+  visual?: VisualBadge;
+  createdAt: number;
+}
+
+export const MEMORY_STORAGE_KEY = 'eyup_ali_ai_memory_v1';
+export const API_KEY_STORAGE_KEY = 'eyup_ali_gemini_key_v1';
+export const AI_CONFIG_STORAGE_KEY = 'eyup_ali_ai_config_v1';
+const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
+const TR_WIKIPEDIA_API_URL = 'https://tr.wikipedia.org/w/api.php';
+const MAX_SAVED_ITEMS = 120;
+
+export function normalizeTurkish(text: string): string {
+  return text
+    .toLocaleLowerCase('tr-TR')
+    .replace(/ç/g, 'c')
+    .replace(/ğ/g, 'g')
+    .replace(/ı/g, 'i')
+    .replace(/ö/g, 'o')
+    .replace(/ş/g, 's')
+    .replace(/ü/g, 'u')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokenize(text: string): string[] {
+  const stopWords = new Set([
+    'mi', 'mu', 'mı', 'ne', 've', 'ile', 'bir', 'bu', 'da', 'de',
+    'bana', 'ben', 'sen', 'cok', 'ic', 'ya',
+  ]);
+  return normalizeTurkish(text)
+    .split(' ')
+    .filter((w) => w.length >= 2 && !stopWords.has(w));
+}
+
+function scoreOverlap(queryNorm: string, queryTokens: string[], candidateText: string, keywords: string[] = []): number {
+  const candNorm = normalizeTurkish(candidateText);
+  if (!queryNorm) return 0;
+  if (candNorm === queryNorm) return 100;
+  if (candNorm.length >= 6 && queryNorm.length >= 6 && (candNorm.includes(queryNorm) || queryNorm.includes(candNorm))) {
+    return 40;
+  }
+
+  let score = 0;
+  for (const kw of keywords) {
+    const kwNorm = normalizeTurkish(kw);
+    if (!kwNorm) continue;
+    if (queryNorm.includes(kwNorm)) {
+      score += kwNorm.includes(' ') ? 12 : 8;
+    } else if (queryTokens.some((t) => kwNorm.startsWith(t) || t.startsWith(kwNorm))) {
+      score += 4;
+    }
+  }
+
+  const candTokens = tokenize(candidateText);
+  for (const qt of queryTokens) {
+    if (candTokens.some((ct) => ct === qt)) {
+      score += 5;
+    } else if (qt.length >= 4 && candTokens.some((ct) => ct.startsWith(qt.slice(0, 4)))) {
+      score += 2;
+    }
+  }
+  return score;
+}
+
+export interface LocalAnswerMatch {
+  reply: string;
+  source: 'memory' | 'offline';
+}
+
+function findSavedMemoryMatch(
+  query: string,
+  ageGroup: AgeGroup,
+  savedMemory: SavedMemoryEntry[],
+  animalId?: string
+): SavedMemoryEntry | null {
+  const queryNorm = normalizeTurkish(query);
+  const queryTokens = tokenize(query);
+  if (!queryNorm) return null;
+
+  let bestMemory: { entry: SavedMemoryEntry; score: number } | null = null;
+  for (const entry of savedMemory) {
+    if (animalId && entry.animalId && entry.animalId !== animalId) continue;
+    let score = scoreOverlap(queryNorm, queryTokens, entry.question);
+    if (score >= 10 && entry.ageGroup === ageGroup) score += 3;
+    if (score >= 10 && (!bestMemory || score > bestMemory.score)) {
+      bestMemory = { entry, score };
+    }
+  }
+  return bestMemory ? bestMemory.entry : null;
+}
+
+function findAnimalKeywordReply(query: string, animalId?: string): string | null {
+  if (!animalId || !ANIMAL_OFFLINE_REPLIES[animalId]) return null;
+  const queryNorm = normalizeTurkish(query);
+  const queryTokens = tokenize(query);
+  const animalData = ANIMAL_OFFLINE_REPLIES[animalId];
+  for (const kr of animalData.keywordReplies) {
+    const kwScore = scoreOverlap(queryNorm, queryTokens, kr.keywords.join(' '), kr.keywords);
+    if (kwScore >= 6) {
+      return kr.reply;
+    }
+  }
+  return null;
+}
+
+function findOfflineBankMatch(
+  query: string,
+  ageGroup: AgeGroup,
+  bank: OfflineQAEntry[] = OFFLINE_QA_BANK
+): { entry: OfflineQAEntry; score: number } | null {
+  const queryNorm = normalizeTurkish(query);
+  const queryTokens = tokenize(query);
+  if (!queryNorm) return null;
+
+  let bestBank: { entry: OfflineQAEntry; score: number } | null = null;
+  for (const entry of bank) {
+    let score = scoreOverlap(queryNorm, queryTokens, entry.question, entry.keywords);
+    if (score > 0 && entry.ageGroups.includes(ageGroup)) score += 3;
+    if (score >= 6 && (!bestBank || score > bestBank.score)) {
+      bestBank = { entry, score };
+    }
+  }
+  return bestBank;
+}
+
+function isConversationalPrompt(query: string): boolean {
+  const norm = normalizeTurkish(query);
+  const phrases = [
+    'bilmece', 'masal', 'hikaye', 'ninni', 'sarki', 'cee', 'ceee',
+    'el salla', 'alkis', 'sayalim', 'nasilsin', 'sen kimsin', 'seviyorum',
+    'oyun oyna', 'oynayalim', 'iyi arkadas', 'dis firca', 'burnum nerede',
+  ];
+  return phrases.some((p) => norm.includes(p));
+}
+
+function getGeneralFallback(ageGroup: AgeGroup, animalId?: string, rng: () => number = Math.random): string {
+  if (animalId && ANIMAL_OFFLINE_REPLIES[animalId]) {
+    return pickRandom(ANIMAL_OFFLINE_REPLIES[animalId].generalReplies[ageGroup], rng);
+  }
+  return pickRandom(ANIMAL_OFFLINE_REPLIES.bilge.generalReplies[ageGroup], rng);
+}
+
+export function findBestLocalAnswer(
+  query: string,
+  ageGroup: AgeGroup,
+  savedMemory: SavedMemoryEntry[],
+  bank: OfflineQAEntry[] = OFFLINE_QA_BANK,
+  options: { animalId?: string; isGreeting?: boolean; rng?: () => number } = {}
+): LocalAnswerMatch {
+  const { animalId, isGreeting = false, rng = Math.random } = options;
+
+  // Animal greeting shortcut (instant, warm, character-authentic)
+  if (isGreeting && animalId && ANIMAL_OFFLINE_REPLIES[animalId]) {
+    const greetings = ANIMAL_OFFLINE_REPLIES[animalId].greetings[ageGroup];
+    return { reply: pickRandom(greetings, rng), source: 'offline' };
+  }
+
+  // 1. Check previously saved localStorage memory first
+  const memMatch = findSavedMemoryMatch(query, ageGroup, savedMemory, animalId);
+  if (memMatch) {
+    return { reply: memMatch.answer, source: 'memory' };
+  }
+
+  // 2. Check animal-specific offline keyword replies if on a phone call
+  const animalReply = findAnimalKeywordReply(query, animalId);
+  if (animalReply) {
+    return { reply: animalReply, source: 'offline' };
+  }
+
+  // 3. Check built-in age-appropriate pedagogical Q&A bank
+  const bankMatch = findOfflineBankMatch(query, ageGroup, bank);
+  if (bankMatch) {
+    return { reply: bankMatch.entry.answer, source: 'offline' };
+  }
+
+  // 4. Warm character or Baykuş Bilge general fallback tailored to age group
+  return { reply: getGeneralFallback(ageGroup, animalId, rng), source: 'offline' };
+}
+
+/* ---------- Keyless Turkish Wikipedia learning engine ---------- */
+
+const WIKI_STOP_WORDS = new Set([
+  'nedir', 'ne', 'nasil', 'neden', 'nicin', 'niye', 'kim', 'kimdir',
+  'nerede', 'neresi', 'neresidir', 'kac', 'hangi', 'hangisi', 'acaba',
+  'bana', 'bize', 'ben', 'sen', 'biz', 'siz', 'onlar', 'anlat', 'anlatir',
+  'soyle', 'soyler', 'hakkinda', 'bilgi', 'ver', 'verir', 'misin', 'misiniz',
+  'musun', 'musunuz', 'mi', 'mu', 'var', 'yok', 'bir', 'iki', 'bu', 'su',
+  've', 'ile', 'icin', 'gibi', 'cok', 'kadar', 'olur', 'yapar', 'yasar',
+  'yer', 'demek', 'sey', 'oldu', 'oluyor', 'olusur', 'kucuk', 'buyuk',
+  'guzel', 'lutfen', 'sor', 'ogret', 'konus', 'merhaba', 'selam', 'tane',
+  'neler', 'nelerdir', 'niyedir', 'zaman', 'cikar', 'gelir', 'gider', 'der',
+  'icmek', 'yemek', 'bak', 'ise', 'de', 'da', 'ki', 'en', 'daha', 'hep',
+  'haydi', 'hadi', 'sadece', 'biraz', 'bunun', 'sunun', 'onun', 'seyi',
+  'dedin', 'acikla', 'bilmek', 'istiyorum', 'merak', 'ettim', 'ediyorum',
+]);
+
+const UNSAFE_WIKI_PATTERNS = [
+  'anlam ayrimi', 'anlamlara gelebilir', 'olum', 'oldur', 'oldurme',
+  'savas', 'silah', 'cinayet', 'intihar', 'teror', 'uyusturucu',
+  'alkol', 'sigara', 'tutun', 'siddet', 'cinsel', 'erotik', 'porno',
+  'tecavuz', 'bomba', 'saldiri', 'kanser', 'suikast', 'idam', 'iskence',
+  'cezaevi', 'mafya', 'kumar', 'kanli', 'katliam', 'isyan', 'darbe',
+  'nukleer', 'zehir', 'dehset', 'korkunc', 'infaz', 'salgin', 'felaket',
+  'deprem felaket', 'soykirim', 'fuhus', 'istismar', 'harb', 'catisma',
+];
+
+export function extractWikiSearchQuery(question: string): string {
+  const cleaned = question
+    // Strip common Turkish possessive/case suffixes attached via apostrophe (e.g. "Türkiye'nin" -> "Türkiye")
+    .replace(/['’][a-zA-ZçğıİöşüÇĞİÖŞÜ]+/g, '')
+    .replace(/[^a-zA-ZçğıİöşüÇĞİÖŞÜ0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return '';
+
+  const words = cleaned
+    .split(' ')
+    .filter((w) => w.length >= 2 && !WIKI_STOP_WORDS.has(normalizeTurkish(w)));
+
+  if (words.length === 0) return '';
+  return words.slice(0, 3).join(' ').slice(0, 48).trim();
+}
+
+export function isChildSafeWikiText(title: string, extract: string): boolean {
+  const trimmed = extract.trim();
+  if (trimmed.length < 25) return false;
+  const combinedNorm = normalizeTurkish(`${title} ${trimmed}`);
+  for (const term of UNSAFE_WIKI_PATTERNS) {
+    if (combinedNorm.includes(term)) return false;
+  }
+  return true;
+}
+
+function cleanWikiPlainText(raw: string): string {
+  let text = raw
+    .replace(/\[\d+[^\]]*\]/g, '')
+    .replace(/\[[a-z]\]/gi, '')
+    .replace(/\s*\([^()]*\)\s*/g, ' ')
+    // Run once more for nested parentheticals
+    .replace(/\s*\([^()]*\)\s*/g, ' ')
+    // Simplify dry taxonomy phrases for toddler-friendly reading
+    .replace(/,?\s*(?:[A-ZÇĞİÖŞÜa-zçğıöşü-]+\s+){1,4}(?:takımında(?:ki)?|familyasında(?:ki)?|familyasından|sınıfında(?:ki)?|cinsinden|şubesinde(?:ki)?)\s+(?:yer alan|bulunan|ait(?:\s+olan)?)\s*,?\s*/gi, ', ')
+    .replace(/[*_`#]+/g, '')
+    .replace(/,\s*,+/g, ',')
+    .replace(/,\s*\./g, '.')
+    .replace(/\s+([.,!?;:])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // Clean leading comma after subject if any (e.g. "Penguen, uçamayan" is great; remove doubled commas or trailing ",.")
+  text = text.replace(/^,\s*/, '').replace(/\s+\./g, '.').trim();
+  return text;
+}
+
+function splitTurkishSentences(text: string): string[] {
+  const protectedText = text.replace(/\b(Dr|Prof|Doç|vb|vs|yy|yak|örn|MÖ|MS)\./gi, '$1__DOT__');
+  return protectedText
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.replace(/__DOT__/g, '.').trim())
+    .filter((s) => s.length >= 12);
+}
+
+function truncateAtWord(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const slice = text.slice(0, maxChars);
+  const lastComma = slice.lastIndexOf(',');
+  if (lastComma > maxChars * 0.55) {
+    return `${slice.slice(0, lastComma).trim()}.`;
+  }
+  const lastSpace = slice.lastIndexOf(' ');
+  const cut = lastSpace > maxChars * 0.5 ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[.,;:!?-]+$/, '').trim()}.`;
+}
+
+export function formatWikiForAge(
+  title: string,
+  extract: string,
+  ageGroup: AgeGroup,
+  animalName?: string
+): string {
+  const cleaned = cleanWikiPlainText(extract);
+  const sentences = splitTurkishSentences(cleaned);
+  const first = sentences[0] ?? cleaned;
+  const second = sentences[1] ?? '';
+  const speakerPrefix = animalName ? `${animalName} diyor ki: ` : '';
+
+  switch (ageGroup) {
+    case '0-1': {
+      const tiny = truncateAtWord(first, 85);
+      return `${speakerPrefix}Cee-ee! ${title}! ${tiny}`;
+    }
+    case '1-2': {
+      const shortOne = truncateAtWord(first, 120);
+      return `${speakerPrefix}Vay canına! ${shortOne} Ne güzel, değil mi?`;
+    }
+    case '2-3': {
+      const fact = truncateAtWord(first, 165);
+      return `${speakerPrefix}Hadi birlikte öğrenelim! ${fact} Çok ilginç, değil mi?`;
+    }
+    case '3-4':
+    default: {
+      const combined = second && first.length + second.length <= 230 ? `${first} ${second}` : first;
+      const fact = truncateAtWord(combined, 235);
+      return `${speakerPrefix}Harika bir soru! ${fact} Başka ne merak ediyorsun?`;
+    }
+  }
+}
+
+function hasWikiRelevance(query: string, title: string, extract: string): boolean {
+  const qTokens = normalizeTurkish(query)
+    .split(' ')
+    .filter((w) => w.length >= 3);
+  if (qTokens.length === 0) return false;
+  const targetNorm = normalizeTurkish(`${title} ${extract.slice(0, 220)}`);
+  return qTokens.some((qt) => {
+    const stem = qt.length >= 5 ? qt.slice(0, 4) : qt;
+    return targetNorm.includes(stem);
+  });
+}
+
+interface WikiApiPage {
+  title?: string;
+  extract?: string;
+  index?: number;
+  thumbnail?: {
+    source?: string;
+  };
+}
+
+export async function fetchTurkishWikipediaAnswer(
+  question: string,
+  ageGroup: AgeGroup,
+  options: { animalName?: string; fetchImpl?: typeof fetch } = {}
+): Promise<{ title: string; reply: string; imageUrl?: string } | null> {
+  const searchQuery = extractWikiSearchQuery(question);
+  if (!searchQuery) return null;
+
+  const fetchFn = options.fetchImpl ?? (typeof fetch !== 'undefined' ? fetch : undefined);
+  if (!fetchFn) return null;
+
+  const url =
+    `${TR_WIKIPEDIA_API_URL}?action=query&generator=search` +
+    `&gsrsearch=${encodeURIComponent(searchQuery)}` +
+    `&gsrlimit=3&gsrnamespace=0&prop=extracts|pageimages&piprop=thumbnail&pithumbsize=320` +
+    `&exintro=1&explaintext=1&exsentences=3&redirects=1&format=json&origin=*`;
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), 6000) : null;
+
+  try {
+    const res = await fetchFn(url, controller ? { signal: controller.signal } : undefined);
+    if (!res.ok) return null;
+    const data = (await res.json()) as { query?: { pages?: Record<string, WikiApiPage> } };
+    const pagesMap = data?.query?.pages;
+    if (!pagesMap || typeof pagesMap !== 'object') return null;
+
+    const pages = Object.values(pagesMap).sort((a, b) => (a.index ?? 99) - (b.index ?? 99));
+    for (const page of pages) {
+      const title = typeof page.title === 'string' ? page.title.trim() : '';
+      const extract = typeof page.extract === 'string' ? page.extract.trim() : '';
+      if (!title || !extract) continue;
+      if (!isChildSafeWikiText(title, extract)) continue;
+      if (!hasWikiRelevance(searchQuery, title, extract)) continue;
+      const rawThumb = page.thumbnail?.source;
+      const imageUrl = isSafeImageUrl(rawThumb) ? rawThumb : undefined;
+      return {
+        title,
+        reply: formatWikiForAge(title, extract, ageGroup, options.animalName),
+        imageUrl,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
+/* ---------- localStorage helpers ---------- */
+
+export function loadSavedMemory(): SavedMemoryEntry[] {
+  try {
+    const raw = localStorage.getItem(MEMORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is SavedMemoryEntry =>
+        item &&
+        typeof item === 'object' &&
+        typeof item.id === 'string' &&
+        typeof item.question === 'string' &&
+        typeof item.answer === 'string'
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveMemoryEntry(entry: Omit<SavedMemoryEntry, 'id' | 'createdAt'>): SavedMemoryEntry[] {
+  const existing = loadSavedMemory();
+  const qNorm = normalizeTurkish(entry.question);
+  // Deduplicate by normalized question + animalId so memory stays tidy
+  const filtered = existing.filter(
+    (item) => !(normalizeTurkish(item.question) === qNorm && (item.animalId ?? '') === (entry.animalId ?? ''))
+  );
+  const nextItem: SavedMemoryEntry = {
+    ...entry,
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    createdAt: Date.now(),
+  };
+  const updated = [nextItem, ...filtered].slice(0, MAX_SAVED_ITEMS);
+  try {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify(updated));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return updated;
+}
+
+export function deleteMemoryEntry(id: string): SavedMemoryEntry[] {
+  const updated = loadSavedMemory().filter((item) => item.id !== id);
+  try {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify(updated));
+  } catch {
+    // Ignore
+  }
+  return updated;
+}
+
+export function clearSavedMemory(): void {
+  try {
+    localStorage.removeItem(MEMORY_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function getProviderMeta(provider: AIProviderId): AIProviderMeta {
+  return AI_PROVIDERS.find((p) => p.id === provider) ?? AI_PROVIDERS[0];
+}
+
+export function getDefaultAIConfig(provider: AIProviderId = 'gemini'): AIProviderConfig {
+  const meta = getProviderMeta(provider);
+  return {
+    provider: meta.id,
+    apiKey: '',
+    model: meta.defaultModel,
+    customBaseUrl: meta.id === 'custom' ? meta.defaultBaseUrl : '',
+  };
+}
+
+export function loadAIConfig(): AIProviderConfig {
+  try {
+    const raw = localStorage.getItem(AI_CONFIG_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<AIProviderConfig>;
+      const provider: AIProviderId =
+        parsed.provider === 'gemini' ||
+        parsed.provider === 'openai' ||
+        parsed.provider === 'nvidia' ||
+        parsed.provider === 'custom'
+          ? parsed.provider
+          : 'gemini';
+      const meta = getProviderMeta(provider);
+      return {
+        provider,
+        apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '',
+        model: typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : meta.defaultModel,
+        customBaseUrl: typeof parsed.customBaseUrl === 'string' && parsed.customBaseUrl.trim()
+          ? parsed.customBaseUrl.trim()
+          : provider === 'custom'
+            ? meta.defaultBaseUrl
+            : '',
+      };
+    }
+    // Backward compatibility with legacy Gemini-only storage key
+    const legacyKey = (localStorage.getItem(API_KEY_STORAGE_KEY) ?? '').trim();
+    return {
+      ...getDefaultAIConfig('gemini'),
+      apiKey: legacyKey,
+    };
+  } catch {
+    return getDefaultAIConfig('gemini');
+  }
+}
+
+export function saveAIConfig(config: AIProviderConfig): void {
+  const meta = getProviderMeta(config.provider);
+  const cleaned: AIProviderConfig = {
+    provider: meta.id,
+    apiKey: config.apiKey.trim(),
+    model: config.model.trim() || meta.defaultModel,
+    customBaseUrl: config.customBaseUrl.trim() || (meta.id === 'custom' ? meta.defaultBaseUrl : ''),
+  };
+  try {
+    localStorage.setItem(AI_CONFIG_STORAGE_KEY, JSON.stringify(cleaned));
+    if (cleaned.provider === 'gemini' && cleaned.apiKey) {
+      localStorage.setItem(API_KEY_STORAGE_KEY, cleaned.apiKey);
+    } else if (!cleaned.apiKey) {
+      localStorage.removeItem(API_KEY_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function clearAIConfigKey(): AIProviderConfig {
+  const current = loadAIConfig();
+  const next = { ...current, apiKey: '' };
+  saveAIConfig(next);
+  try {
+    localStorage.removeItem(API_KEY_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+  return next;
+}
+
+export function loadApiKey(): string {
+  return loadAIConfig().apiKey;
+}
+
+export function saveApiKey(key: string): void {
+  const current = loadAIConfig();
+  saveAIConfig({ ...current, apiKey: key });
+}
+
+export function clearApiKey(): void {
+  clearAIConfigKey();
+}
+
+/* ---------- Live Multi-Provider AI calls (client-side optional) ---------- */
+
+function getAgeSystemPrompt(ageGroup: AgeGroup): string {
+  switch (ageGroup) {
+    case '0-1':
+      return 'Çocuk 0-1 yaşında bir bebek. Çok kısa, yumuşak, ritmik 1 cümle kur. Ses taklitleri ("cee-ee!", "miyav!", "püüt!") kullan.';
+    case '1-2':
+      return 'Çocuk 1-2 yaşında. Çok basit 1-2 kısa cümle kur. Renk, ses veya basit hareket öner.';
+    case '2-3':
+      return 'Çocuk 2-3 yaşında. Eğlenceli, sıcak ve merak uyandıran en fazla 2 kısa cümle kur.';
+    case '3-4':
+    default:
+      return 'Çocuk 3-4 yaşında. Sıcak, öğretici ve hayal gücünü destekleyen en fazla 2 kısa cümle kur.';
+  }
+}
+
+export function parseLabeledAIReply(rawText: string): { visualLabel?: string; reply: string } {
+  const trimmed = rawText.replace(/\*\*/g, '').trim();
+  const match = trimmed.match(/^\[\s*(?:ETİKET|ETIKET)\s*:\s*([^\]]{1,28})\s*\]\s*/i);
+  if (match) {
+    const label = match[1].trim();
+    const rest = trimmed.slice(match[0].length).trim();
+    return {
+      visualLabel: label || undefined,
+      reply: rest || label,
+    };
+  }
+  return { reply: trimmed };
+}
+
+export function buildChatCompletionsUrl(provider: AIProviderId, customBaseUrl = ''): string | null {
+  if (provider === 'openai') return 'https://api.openai.com/v1/chat/completions';
+  if (provider === 'nvidia') return 'https://integrate.api.nvidia.com/v1/chat/completions';
+  if (provider === 'custom') {
+    const base = (customBaseUrl || 'https://openrouter.ai/api/v1').trim().replace(/\/+$/, '');
+    if (!base.startsWith('https://')) return null;
+    if (base.endsWith('/chat/completions')) return base;
+    return `${base}/chat/completions`;
+  }
+  return null;
+}
+
+function extractTextFromInteraction(payload: unknown): string {
+  if (!payload || typeof payload !== 'object') return '';
+  const obj = payload as {
+    output_text?: unknown;
+    steps?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
+  };
+  if (typeof obj.output_text === 'string' && obj.output_text.trim()) {
+    return obj.output_text.trim();
+  }
+  if (Array.isArray(obj.steps)) {
+    const parts: string[] = [];
+    for (const step of obj.steps) {
+      if (step?.type === 'model_output' && Array.isArray(step.content)) {
+        for (const block of step.content) {
+          if (block?.type === 'text' && typeof block.text === 'string') {
+            parts.push(block.text);
+          }
+        }
+      }
+    }
+    return parts.join('').trim();
+  }
+  return '';
+}
+
+function extractTextFromChatCompletion(payload: unknown): string {
+  if (!payload || typeof payload !== 'object') return '';
+  const obj = payload as {
+    choices?: Array<{ message?: { content?: unknown } }>;
+  };
+  const content = obj.choices?.[0]?.message?.content;
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (part && typeof part === 'object' && 'text' in part && typeof part.text === 'string' ? part.text : ''))
+      .join('')
+      .trim();
+  }
+  return '';
+}
+
+async function callGeminiDirect(params: {
+  apiKey: string;
+  model: string;
+  systemInstruction: string;
+  prompt: string;
+  fetchImpl?: typeof fetch;
+}): Promise<string> {
+  const fetchFn = params.fetchImpl ?? fetch;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
+  try {
+    const res = await fetchFn(GEMINI_INTERACTIONS_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': params.apiKey,
+      },
+      body: JSON.stringify({
+        model: params.model || 'gemini-helium',
+        input: params.prompt,
+        system_instruction: params.systemInstruction,
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
+      }),
+      signal: controller?.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const reply = extractTextFromInteraction(data);
+    if (!reply) throw new Error('Empty reply');
+    return reply;
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
+async function callOpenAICompatibleDirect(params: {
+  provider: AIProviderId;
+  apiKey: string;
+  model: string;
+  customBaseUrl: string;
+  systemInstruction: string;
+  prompt: string;
+  fetchImpl?: typeof fetch;
+}): Promise<string> {
+  const endpoint = buildChatCompletionsUrl(params.provider, params.customBaseUrl);
+  if (!endpoint) throw new Error('Invalid endpoint URL');
+  const fetchFn = params.fetchImpl ?? fetch;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
+  try {
+    const meta = getProviderMeta(params.provider);
+    const res = await fetchFn(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: params.model || meta.defaultModel,
+        messages: [
+          { role: 'system', content: params.systemInstruction },
+          { role: 'user', content: params.prompt },
+        ],
+        max_tokens: 180,
+        temperature: 0.65,
+      }),
+      signal: controller?.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const reply = extractTextFromChatCompletion(data);
+    if (!reply) throw new Error('Empty reply');
+    return reply;
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
+async function callConfiguredProvider(params: {
+  config: AIProviderConfig;
+  systemInstruction: string;
+  prompt: string;
+  fetchImpl?: typeof fetch;
+}): Promise<string> {
+  if (params.config.provider === 'gemini') {
+    return callGeminiDirect({
+      apiKey: params.config.apiKey,
+      model: params.config.model,
+      systemInstruction: params.systemInstruction,
+      prompt: params.prompt,
+      fetchImpl: params.fetchImpl,
+    });
+  }
+  return callOpenAICompatibleDirect({
+    provider: params.config.provider,
+    apiKey: params.config.apiKey,
+    model: params.config.model,
+    customBaseUrl: params.config.customBaseUrl,
+    systemInstruction: params.systemInstruction,
+    prompt: params.prompt,
+    fetchImpl: params.fetchImpl,
+  });
+}
+
+export async function testAIProviderConfig(
+  config: AIProviderConfig
+): Promise<{ ok: boolean; message: string }> {
+  const cleanedKey = config.apiKey.trim();
+  if (!cleanedKey) {
+    return { ok: false, message: 'Lütfen önce geçerli bir API anahtarı girin.' };
+  }
+  if (config.provider === 'custom' && !buildChatCompletionsUrl('custom', config.customBaseUrl)) {
+    return { ok: false, message: 'Özel API adresi https:// ile başlamalıdır.' };
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { ok: false, message: 'Test için internet bağlantısı gerekiyor.' };
+  }
+  try {
+    await callConfiguredProvider({
+      config: { ...config, apiKey: cleanedKey },
+      systemInstruction: 'Sadece "Merhaba!" yaz.',
+      prompt: 'Test',
+    });
+    const meta = getProviderMeta(config.provider);
+    return { ok: true, message: `${meta.label} bağlantısı başarılı! Canlı yanıt aktif.` };
+  } catch {
+    return {
+      ok: false,
+      message: 'Bağlantı doğrulanamadı. Anahtarı, model adını ve internet bağlantınızı kontrol edin.',
+    };
+  }
+}
+
+export async function testGeminiApiKey(apiKey: string): Promise<{ ok: boolean; message: string }> {
+  return testAIProviderConfig({ ...getDefaultAIConfig('gemini'), apiKey });
+}
+
+export interface DualModeAIRequest {
+  message: string;
+  childName: string;
+  ageGroup: AgeGroup;
+  history?: { role: 'user' | 'assistant'; text: string }[];
+  animal?: {
+    id: string;
+    name: string;
+    species: string;
+    soundLabel: string;
+    shortDesc: string;
+  };
+  isGreeting?: boolean;
+}
+
+export interface DualModeAIResult {
+  reply: string;
+  visual: VisualBadge;
+  source: 'gemini' | 'openai' | 'nvidia' | 'custom' | 'wikipedia' | 'memory' | 'offline';
+}
+
+export interface DualModeAIDeps {
+  apiKey?: string;
+  aiConfig?: AIProviderConfig;
+  isOnline?: boolean;
+  savedMemory?: SavedMemoryEntry[];
+  fetchImpl?: typeof fetch;
+  persistMemory?: (entry: Omit<SavedMemoryEntry, 'id' | 'createdAt'>) => void;
+}
+
+export async function askDualModeAI(
+  req: DualModeAIRequest,
+  deps: DualModeAIDeps = {}
+): Promise<DualModeAIResult> {
+  const baseConfig = deps.aiConfig ?? loadAIConfig();
+  const activeConfig: AIProviderConfig = {
+    ...baseConfig,
+    apiKey: (deps.apiKey !== undefined ? deps.apiKey : baseConfig.apiKey).trim(),
+  };
+  const isOnline = deps.isOnline !== undefined
+    ? deps.isOnline
+    : typeof navigator === 'undefined'
+      ? false
+      : navigator.onLine;
+  const savedMemory = deps.savedMemory ?? loadSavedMemory();
+  const persistMemory = deps.persistMemory ?? ((entry) => {
+    saveMemoryEntry(entry);
+  });
+
+  // 1. If online & parent configured an optional API key, call the selected provider directly!
+  if (isOnline && activeConfig.apiKey) {
+    try {
+      const personaHeader = req.animal
+        ? `Sen "${req.animal.name}" adlı ${req.animal.species}sin (${req.animal.shortDesc}). Şu an telefonda "${req.childName}" ile konuşuyorsun. Ara sıra doğal olarak "${req.animal.soundLabel}" sesini kullan.`
+        : `Sen "${req.childName}" adlı çocuğun en tatlı, güvenli ve öğretici oyun arkadaşısın (Baykuş Bilge).`;
+
+      const systemInstruction = [
+        personaHeader,
+        'Sadece Türkçe konuş.',
+        getAgeSystemPrompt(req.ageGroup),
+        req.isGreeting
+          ? 'Sadece sıcak bir selam ver.'
+          : 'Yanıtının en başına mutlaka tek veya iki kelimelik büyük harfli görsel etiketini "[ETİKET: KELİME]" biçiminde ekle (örneğin [ETİKET: ASLAN] veya [ETİKET: KIRMIZI ELMA]). Hemen ardından en fazla 1-2 kısa cümle yaz.',
+        'Güvenlik: Asla korkutucu, şiddet içeren, olumsuz veya yetişkin konularından bahsetme. Markdown, yıldız işareti veya liste kullanma. Sesli okunmaya uygun doğal konuşma dili kullan.',
+      ].join(' ');
+
+      const historyText = (req.history ?? [])
+        .slice(-6)
+        .map((h) => `${h.role === 'user' ? req.childName : req.animal?.name ?? 'Bilge'}: ${h.text.slice(0, 180)}`)
+        .join('\n');
+
+      const prompt = req.isGreeting && req.animal
+        ? `Telefon çaldı ve ${req.childName} açtı! Ona adıyla seslenip "${req.animal.soundLabel}" diyerek çok sıcak ve kısa bir açılış selamı ver.`
+        : historyText
+          ? `Önceki kısa sohbet:\n${historyText}\n\n${req.childName}: ${req.message}\n\nKısa ve tatlı bir yanıt ver:`
+          : `${req.childName}: "${req.message}". Kısa, sıcak ve yaşına uygun yanıt ver.`;
+
+      const rawReply = await callConfiguredProvider({
+        config: activeConfig,
+        systemInstruction,
+        prompt,
+        fetchImpl: deps.fetchImpl,
+      });
+
+      const parsed = parseLabeledAIReply(rawReply);
+      const visual = resolveVisualBadge(req.message, parsed.reply, {
+        explicitLabel: parsed.visualLabel,
+        animalId: req.animal?.id,
+      });
+
+      if (!req.isGreeting && req.message.trim()) {
+        persistMemory({
+          question: req.message.trim(),
+          answer: parsed.reply,
+          ageGroup: req.ageGroup,
+          animalId: req.animal?.id,
+          visual,
+        });
+      }
+
+      return { reply: parsed.reply, visual, source: activeConfig.provider };
+    } catch {
+      // Smoothly fall through to local memory / Wikipedia / offline bank without error!
+    }
+  }
+
+  // Greeting shortcut (instant, warm, character-authentic)
+  if (req.isGreeting && req.animal) {
+    const localGreeting = findBestLocalAnswer(req.message, req.ageGroup, savedMemory, OFFLINE_QA_BANK, {
+      animalId: req.animal.id,
+      isGreeting: true,
+    });
+    const text = req.childName && !localGreeting.reply.includes(req.childName)
+      ? localGreeting.reply.replace('Merhaba', `Merhaba ${req.childName}`)
+      : localGreeting.reply;
+    return {
+      reply: text,
+      visual: resolveVisualBadge(req.animal.species, text, { animalId: req.animal.id }),
+      source: localGreeting.source,
+    };
+  }
+
+  // 2. Check saved localStorage memory FIRST (instant & works completely offline)
+  const memoryMatch = findSavedMemoryMatch(req.message, req.ageGroup, savedMemory, req.animal?.id);
+  if (memoryMatch) {
+    return {
+      reply: memoryMatch.answer,
+      visual: memoryMatch.visual ?? resolveVisualBadge(req.message, memoryMatch.answer, { animalId: req.animal?.id }),
+      source: 'memory',
+    };
+  }
+
+  // 3. Phone-call animal keyword phrases (e.g., "havuç", "miyav", "şarkı söyle")
+  const animalKeywordReply = findAnimalKeywordReply(req.message, req.animal?.id);
+  if (animalKeywordReply) {
+    return {
+      reply: animalKeywordReply,
+      visual: resolveVisualBadge(req.message, animalKeywordReply, { animalId: req.animal?.id }),
+      source: 'offline',
+    };
+  }
+
+  // 4. Built-in conversational / exact curated toddler questions (riddles, lullabies, games)
+  const bankMatch = findOfflineBankMatch(req.message, req.ageGroup, OFFLINE_QA_BANK);
+  if (bankMatch && (bankMatch.score >= 40 || isConversationalPrompt(req.message))) {
+    return {
+      reply: bankMatch.entry.answer,
+      visual: resolveVisualBadge(req.message, bankMatch.entry.answer, {
+        animalId: bankMatch.entry.animalId ?? req.animal?.id,
+      }),
+      source: 'offline',
+    };
+  }
+
+  // 5. Keyless Online Learning Engine: free Turkish Wikipedia + Wikimedia Commons thumbnail
+  if (isOnline && req.message.trim()) {
+    const wiki = await fetchTurkishWikipediaAnswer(req.message, req.ageGroup, {
+      animalName: req.animal?.name,
+      fetchImpl: deps.fetchImpl,
+    });
+    if (wiki) {
+      const visual = resolveVisualBadge(req.message, wiki.reply, {
+        wikiTitle: wiki.title,
+        wikiImageUrl: wiki.imageUrl,
+        animalId: req.animal?.id,
+      });
+      persistMemory({
+        question: req.message.trim(),
+        answer: wiki.reply,
+        ageGroup: req.ageGroup,
+        animalId: req.animal?.id,
+        visual,
+      });
+      return { reply: wiki.reply, visual, source: 'wikipedia' };
+    }
+  }
+
+  // 6. Seamless offline / not-found fallback from built-in age-appropriate pool
+  if (bankMatch) {
+    return {
+      reply: bankMatch.entry.answer,
+      visual: resolveVisualBadge(req.message, bankMatch.entry.answer, {
+        animalId: bankMatch.entry.animalId ?? req.animal?.id,
+      }),
+      source: 'offline',
+    };
+  }
+
+  const fallbackText = getGeneralFallback(req.ageGroup, req.animal?.id);
+  return {
+    reply: fallbackText,
+    visual: resolveVisualBadge(req.message, fallbackText, { animalId: req.animal?.id }),
+    source: 'offline',
+  };
+}
