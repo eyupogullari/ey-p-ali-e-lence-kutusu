@@ -8,6 +8,7 @@ import {
   Lock,
   PhoneIncoming,
   RotateCcw,
+  ShieldCheck,
   Trash2,
   Volume2,
   X,
@@ -16,19 +17,27 @@ import { ANIMALS, type AgeGroup, type AppSettings } from '../data/animals';
 import { OFFLINE_QA_BANK } from '../data/offlineKnowledge';
 import { AGE_PROFILES, verifyParentGate } from '../game/gameLogic';
 import {
-  clearApiKey,
+  AI_PROVIDERS,
+  clearAIConfigKey,
   clearSavedMemory,
   deleteMemoryEntry,
-  loadApiKey,
+  getProviderMeta,
+  loadAIConfig,
   loadSavedMemory,
-  saveApiKey,
-  testGeminiApiKey,
+  saveAIConfig,
+  testAIProviderConfig,
+  type AIProviderConfig,
+  type AIProviderId,
   type SavedMemoryEntry,
 } from '../utils/aiMemory';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface ParentSettingsModalProps {
   settings: AppSettings;
+  initialUnlocked?: boolean;
+  childLockEnabled?: boolean;
+  onToggleChildLock?: () => void;
+  onStartChildLockNow?: () => void;
   onSave: (next: AppSettings) => void;
   onClose: () => void;
   onTriggerRingNow: () => void;
@@ -48,18 +57,22 @@ const AGE_ORDER: AgeGroup[] = ['0-1', '1-2', '2-3', '3-4'];
 
 export function ParentSettingsModal({
   settings,
+  initialUnlocked = false,
+  childLockEnabled = true,
+  onToggleChildLock,
+  onStartChildLockNow,
   onSave,
   onClose,
   onTriggerRingNow,
   onResetProgress,
   onReplayOnboarding,
 }: ParentSettingsModalProps) {
-  const [unlocked, setUnlocked] = useState(false);
+  const [unlocked, setUnlocked] = useState(initialUnlocked);
   const [gateError, setGateError] = useState(false);
   const [draft, setDraft] = useState<AppSettings>({ ...settings });
 
-  // Parent-only Gemini API key state (never shown on child screens)
-  const [apiKeyInput, setApiKeyInput] = useState<string>(() => loadApiKey());
+  // Parent-only multi-provider AI configuration (never shown on child screens)
+  const [aiConfig, setAiConfig] = useState<AIProviderConfig>(() => loadAIConfig());
   const [showApiKey, setShowApiKey] = useState(false);
   const [testingKey, setTestingKey] = useState(false);
   const [keyStatus, setKeyStatus] = useState<{ ok: boolean; message: string } | null>(null);
@@ -68,32 +81,48 @@ export function ParentSettingsModal({
   const [memoryEntries, setMemoryEntries] = useState<SavedMemoryEntry[]>(() => loadSavedMemory());
   const [showMemoryList, setShowMemoryList] = useState(false);
 
+  const currentProviderMeta = getProviderMeta(aiConfig.provider);
+
   const handleGateChoice = (answer: number) => {
     if (verifyParentGate(2, 3, answer)) {
       setUnlocked(true);
       setGateError(false);
       setMemoryEntries(loadSavedMemory());
-      setApiKeyInput(loadApiKey());
+      setAiConfig(loadAIConfig());
     } else {
       setGateError(true);
     }
   };
 
+  const handleProviderChange = (nextProvider: AIProviderId) => {
+    const meta = getProviderMeta(nextProvider);
+    setAiConfig((prev) => ({
+      ...prev,
+      provider: nextProvider,
+      model: meta.defaultModel,
+      customBaseUrl: nextProvider === 'custom' ? prev.customBaseUrl || meta.defaultBaseUrl : '',
+    }));
+    setKeyStatus(null);
+  };
+
   const handleTestKey = async () => {
     setTestingKey(true);
     setKeyStatus(null);
-    const result = await testGeminiApiKey(apiKeyInput);
+    const result = await testAIProviderConfig(aiConfig);
     setKeyStatus(result);
     if (result.ok) {
-      saveApiKey(apiKeyInput);
+      saveAIConfig(aiConfig);
     }
     setTestingKey(false);
   };
 
   const handleRemoveKey = () => {
-    clearApiKey();
-    setApiKeyInput('');
-    setKeyStatus({ ok: true, message: 'API anahtarı silindi. Uygulama çevrimdışı hafıza ile çalışır.' });
+    const cleared = clearAIConfigKey();
+    setAiConfig(cleared);
+    setKeyStatus({
+      ok: true,
+      message: 'API anahtarı silindi. Uygulama anahtarsız Vikipedi ve yerel hafıza ile çalışır.',
+    });
   };
 
   const handleDeleteMemory = (id: string) => {
@@ -106,7 +135,7 @@ export function ParentSettingsModal({
   };
 
   const handleSave = () => {
-    saveApiKey(apiKeyInput);
+    saveAIConfig(aiConfig);
     onSave({
       ...draft,
       childName: draft.childName.trim() || 'Eyüp Ali',
@@ -142,7 +171,7 @@ export function ParentSettingsModal({
             <div>
               <h3 className="font-display text-xl font-bold text-[#3B2B1F]">Ebeveyn Kontrolü</h3>
               <p className="text-sm text-[#6E5B4C] mt-1">
-                Ayarlara, API anahtarına ve hafıza yönetimine girmek için işlemi yanıtlayın:
+                Ayarlara, API sağlayıcı seçimine ve hafıza yönetimine girmek için işlemi yanıtlayın:
               </p>
               <p className="font-display text-3xl font-bold text-[#3B2B1F] mt-3">2 + 3 = ?</p>
             </div>
@@ -277,7 +306,7 @@ export function ParentSettingsModal({
               <button
                 type="button"
                 onClick={() => {
-                  saveApiKey(apiKeyInput);
+                  saveAIConfig(aiConfig);
                   onSave(draft);
                   onClose();
                   onTriggerRingNow();
@@ -289,51 +318,117 @@ export function ParentSettingsModal({
               </button>
             </div>
 
-            {/* Parent-only Gemini API Key (optional for live mode) */}
+            {/* Parent-only Multi-Provider AI Settings (optional) */}
             <div className="pt-4 border-t-2 border-[#ECE2D2] space-y-3">
               <div className="flex items-start gap-2.5">
                 <KeyRound className="w-5 h-5 text-[#6F58B8] mt-0.5 shrink-0" />
                 <div>
-                  <label htmlFor="gemini-api-key-input" className="block text-sm font-bold text-[#3B2B1F]">
-                    Gemini API Anahtarı (İsteğe Bağlı)
-                  </label>
+                  <p className="text-sm font-bold text-[#3B2B1F]">
+                    Yapay Zeka Sağlayıcısı ve API Anahtarı (İsteğe Bağlı)
+                  </p>
                   <p className="text-xs text-[#6E5B4C] mt-0.5 leading-snug">
-                    Anahtar gerekmez: uygulama internetteyken ücretsiz Türkçe Vikipedi'den öğrenip hafızaya kaydeder. İsterseniz kendi Gemini anahtarınızı girerek sohbeti kişiselleştirebilirsiniz (yalnızca bu cihazda saklanır).
+                    Anahtar gerekmez: boş bırakırsanız ücretsiz Türkçe Vikipedi ve yerel hafıza çalışır. İsterseniz seçtiğiniz sağlayıcının anahtarını girebilirsiniz (yalnızca bu cihazda saklanır).
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div>
+                <label htmlFor="ai-provider-select" className="block text-xs font-bold text-[#6E5B4C] mb-1">
+                  Sağlayıcı Seçin
+                </label>
+                <select
+                  id="ai-provider-select"
+                  value={aiConfig.provider}
+                  onChange={(e) => handleProviderChange(e.target.value as AIProviderId)}
+                  className="w-full min-h-[46px] rounded-2xl border-2 border-[#ECE2D2] bg-[#FAF6EF] px-3 text-sm font-bold text-[#3B2B1F]"
+                >
+                  {AI_PROVIDERS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label htmlFor="ai-model-input" className="block text-xs font-bold text-[#6E5B4C]">
+                    Model Adı
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setAiConfig((prev) => ({ ...prev, model: currentProviderMeta.defaultModel }))}
+                    className="text-xs font-bold text-[#6F58B8] hover:underline cursor-pointer"
+                  >
+                    Varsayılanı kullan
+                  </button>
+                </div>
                 <input
-                  id="gemini-api-key-input"
-                  type={showApiKey ? 'text' : 'password'}
+                  id="ai-model-input"
+                  type="text"
                   autoComplete="off"
                   spellCheck={false}
-                  value={apiKeyInput}
-                  onChange={(e) => setApiKeyInput(e.target.value)}
-                  placeholder="AIza..."
-                  className="flex-1 min-h-[46px] rounded-2xl border-2 border-[#ECE2D2] bg-[#FAF6EF] px-3 text-sm font-mono text-[#3B2B1F] focus:outline-none focus:border-[#6F58B8]"
+                  value={aiConfig.model}
+                  onChange={(e) => setAiConfig((prev) => ({ ...prev, model: e.target.value }))}
+                  placeholder={currentProviderMeta.defaultModel}
+                  className="w-full min-h-[44px] rounded-2xl border-2 border-[#ECE2D2] bg-[#FAF6EF] px-3 text-sm font-mono text-[#3B2B1F] focus:outline-none focus:border-[#6F58B8]"
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowApiKey((v) => !v)}
-                  aria-label={showApiKey ? 'Anahtarı gizle' : 'Anahtarı göster'}
-                  className="min-w-[46px] min-h-[46px] rounded-2xl border-2 border-[#ECE2D2] bg-white flex items-center justify-center text-[#6E5B4C] cursor-pointer"
-                >
-                  {showApiKey ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
-                </button>
+              </div>
+
+              {aiConfig.provider === 'custom' && (
+                <div>
+                  <label htmlFor="ai-baseurl-input" className="block text-xs font-bold text-[#6E5B4C] mb-1">
+                    API Adresi (Base URL)
+                  </label>
+                  <input
+                    id="ai-baseurl-input"
+                    type="url"
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={aiConfig.customBaseUrl}
+                    onChange={(e) => setAiConfig((prev) => ({ ...prev, customBaseUrl: e.target.value }))}
+                    placeholder="https://openrouter.ai/api/v1"
+                    className="w-full min-h-[44px] rounded-2xl border-2 border-[#ECE2D2] bg-[#FAF6EF] px-3 text-sm font-mono text-[#3B2B1F] focus:outline-none focus:border-[#6F58B8]"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label htmlFor="gemini-api-key-input" className="block text-xs font-bold text-[#6E5B4C] mb-1">
+                  API Anahtarı ({currentProviderMeta.label})
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="gemini-api-key-input"
+                    type={showApiKey ? 'text' : 'password'}
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={aiConfig.apiKey}
+                    onChange={(e) => setAiConfig((prev) => ({ ...prev, apiKey: e.target.value }))}
+                    placeholder={currentProviderMeta.keyPlaceholder}
+                    className="flex-1 min-h-[46px] rounded-2xl border-2 border-[#ECE2D2] bg-[#FAF6EF] px-3 text-sm font-mono text-[#3B2B1F] focus:outline-none focus:border-[#6F58B8]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowApiKey((v) => !v)}
+                    aria-label={showApiKey ? 'Anahtarı gizle' : 'Anahtarı göster'}
+                    className="min-w-[46px] min-h-[46px] rounded-2xl border-2 border-[#ECE2D2] bg-white flex items-center justify-center text-[#6E5B4C] cursor-pointer"
+                  >
+                    {showApiKey ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
+                  </button>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={handleTestKey}
-                  disabled={testingKey || !apiKeyInput.trim()}
+                  disabled={testingKey || !aiConfig.apiKey.trim()}
                   className="min-h-[44px] px-4 rounded-2xl bg-[#EEE9FA] text-[#553D9E] font-bold text-sm disabled:opacity-45 cursor-pointer"
                 >
-                  {testingKey ? 'Test ediliyor...' : 'Anahtarı Test Et'}
+                  {testingKey ? 'Test ediliyor...' : 'Bağlantıyı Test Et'}
                 </button>
-                {apiKeyInput.trim() && (
+                {aiConfig.apiKey.trim() && (
                   <button
                     type="button"
                     onClick={handleRemoveKey}
@@ -385,7 +480,10 @@ export function ParentSettingsModal({
                       className="rounded-2xl bg-[#FAF6EF] border border-[#ECE2D2] p-3 flex items-start justify-between gap-2"
                     >
                       <div className="min-w-0 text-xs">
-                        <p className="font-bold text-[#3B2B1F] truncate">{entry.question}</p>
+                        <p className="font-bold text-[#3B2B1F] truncate">
+                          {entry.visual?.label ? `${entry.visual.label} · ` : ''}
+                          {entry.question}
+                        </p>
                         <p className="text-[#6E5B4C] line-clamp-2 mt-0.5">{entry.answer}</p>
                       </div>
                       <button
@@ -418,7 +516,7 @@ export function ParentSettingsModal({
               <div className="flex items-center justify-between">
                 <span className="inline-flex items-center gap-2 text-sm font-bold text-[#3B2B1F]">
                   <Volume2 className="w-5 h-5 text-[#2B8CEE]" />
-                  <span>Sesli Okuma</span>
+                  <span>Otomatik Sesli Okuma</span>
                 </span>
                 <button
                   type="button"
@@ -459,6 +557,55 @@ export function ParentSettingsModal({
               </div>
             </div>
 
+            {/* Child Lock / Kiosk Protection toggle */}
+            {onToggleChildLock && (
+              <div className="pt-4 border-t-2 border-[#ECE2D2] space-y-3">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-2.5">
+                    <ShieldCheck className="w-5 h-5 text-[#6F58B8]" />
+                    <div>
+                      <p className="text-sm font-bold text-[#3B2B1F]">Çocuk Kilidi (Kiosk)</p>
+                      <p className="text-xs text-[#6E5B4C]">Tam ekran ve geri tuşu koruması</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={childLockEnabled}
+                    aria-label="Çocuk kilidini aç veya kapat"
+                    onClick={onToggleChildLock}
+                    className={`min-w-[60px] h-9 rounded-full p-1 transition-colors cursor-pointer ${
+                      childLockEnabled ? 'bg-[#6F58B8]' : 'bg-[#D6CBB8]'
+                    }`}
+                  >
+                    <span
+                      className={`block w-7 h-7 rounded-full bg-white shadow transition-transform ${
+                        childLockEnabled ? 'translate-x-6' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+                {onStartChildLockNow && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      saveAIConfig(aiConfig);
+                      onSave({
+                        ...draft,
+                        childName: draft.childName.trim() || 'Eyüp Ali',
+                      });
+                      onClose();
+                      onStartChildLockNow();
+                    }}
+                    className="w-full min-h-[46px] rounded-2xl bg-[#EEE9FA] text-[#4C368F] font-display font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>Tam Ekran & Çocuk Modunu Başlat</span>
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Android PWA Install */}
             <PWAInstallButton />
 
@@ -467,7 +614,7 @@ export function ParentSettingsModal({
               <button
                 type="button"
                 onClick={() => {
-                  saveApiKey(apiKeyInput);
+                  saveAIConfig(aiConfig);
                   onReplayOnboarding();
                   onClose();
                 }}

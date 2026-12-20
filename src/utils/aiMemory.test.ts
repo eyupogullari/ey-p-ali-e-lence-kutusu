@@ -176,5 +176,65 @@ test('askDualModeAI falls back smoothly to offline pool when offline or Wikipedi
   );
   assert.equal(res.source, 'offline');
   assert.ok(res.reply.length > 5);
+  assert.ok(res.visual.label.length > 0);
 });
+
+test('buildChatCompletionsUrl and parseLabeledAIReply support multi-provider AI configs', async () => {
+  const { buildChatCompletionsUrl, parseLabeledAIReply } = await import('./aiMemory');
+  assert.equal(buildChatCompletionsUrl('openai'), 'https://api.openai.com/v1/chat/completions');
+  assert.equal(buildChatCompletionsUrl('nvidia'), 'https://integrate.api.nvidia.com/v1/chat/completions');
+  assert.equal(
+    buildChatCompletionsUrl('custom', 'https://openrouter.ai/api/v1/'),
+    'https://openrouter.ai/api/v1/chat/completions'
+  );
+  assert.equal(buildChatCompletionsUrl('custom', 'http://insecure.example.com'), null);
+
+  const parsed = parseLabeledAIReply('[ETİKET: İTFAİYE ARACI] Kırmızı ve çok hızlı bir araçtır!');
+  assert.equal(parsed.visualLabel, 'İTFAİYE ARACI');
+  assert.equal(parsed.reply, 'Kırmızı ve çok hızlı bir araçtır!');
+});
+
+test('askDualModeAI routes OpenAI-compatible provider directly and saves visual label in memory', async () => {
+  const stored: SavedMemoryEntry[] = [];
+  const mockOpenAIFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    assert.equal(url, 'https://api.openai.com/v1/chat/completions');
+    const authHeader = (init?.headers as Record<string, string>)?.Authorization;
+    assert.equal(authHeader, 'Bearer sk-test-123');
+    return new Response(
+      JSON.stringify({
+        choices: [
+          { message: { content: '[ETİKET: KIRMIZI ELMA] Kırmızı elma çok tatlı ve çıtır bir meyvedir!' } },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const result = await askDualModeAI(
+    { message: 'Elma nedir?', childName: 'Eyüp Ali', ageGroup: '2-3' },
+    {
+      isOnline: true,
+      aiConfig: {
+        provider: 'openai',
+        apiKey: 'sk-test-123',
+        model: 'gpt-4o-mini',
+        customBaseUrl: '',
+      },
+      savedMemory: stored,
+      fetchImpl: mockOpenAIFetch,
+      persistMemory: (entry) => {
+        stored.push({ ...entry, id: 'm-openai', createdAt: Date.now() });
+      },
+    }
+  );
+
+  assert.equal(result.source, 'openai');
+  assert.equal(result.visual.label, 'KIRMIZI ELMA');
+  assert.equal(result.visual.emoji, '🍎');
+  assert.equal(result.reply, 'Kırmızı elma çok tatlı ve çıtır bir meyvedir!');
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].visual?.label, 'KIRMIZI ELMA');
+});
+
 

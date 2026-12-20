@@ -1,14 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Send, Volume2 } from 'lucide-react';
+import { Mic, MicOff, Send } from 'lucide-react';
 import { ANIMALS, ASK_SUGGESTIONS, type AgeGroup } from '../data/animals';
 import { getAgeProfile } from '../game/gameLogic';
 import { askDualModeAI } from '../utils/aiMemory';
+import {
+  resolveVisualBadge,
+  shortenForVisualCard,
+  type VisualBadge,
+} from '../utils/visualCards';
 import { AnimalAvatar } from './AnimalAvatar';
-import { speakText, stopAllSpeech } from '../utils/sound';
+import { VisualAnswerCard } from './VisualAnswerCard';
+import { speakText, stopAllSpeech, unlockAudioEngine } from '../utils/sound';
 
 interface ChatItem {
   role: 'user' | 'assistant';
   text: string;
+  visual?: VisualBadge;
 }
 
 interface AskViewProps {
@@ -35,11 +42,12 @@ export function AskView({ childName, ageGroup, voiceEnabled }: AskViewProps) {
     {
       role: 'assistant',
       text: `Merhaba ${childName}! Ben Baykuş Bilge. Bana istediğin her şeyi sorabilirsin!`,
+      visual: resolveVisualBadge('baykuş', 'Baykuş Bilge', { animalId: 'bilge' }),
     },
   ]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
-  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [speakingIndex, setSpeakingIndex] = useState<number | null>(null);
   const [isListening, setIsListening] = useState(false);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
@@ -59,13 +67,17 @@ export function AskView({ childName, ageGroup, voiceEnabled }: AskViewProps) {
     };
   }, []);
 
-  const readReply = (text: string) => {
-    if (!voiceEnabled) return;
-    speakText(text, {
+  const readCardAloud = (item: ChatItem, index: number, forceSpeak = false) => {
+    if (!forceSpeak && !voiceEnabled) return;
+    unlockAudioEngine();
+    const shortCaption = shortenForVisualCard(item.text, 2, 155);
+    const labelPrefix =
+      item.visual?.label && item.visual.label !== 'BİLGE' ? `${item.visual.label}. ` : '';
+    speakText(`${labelPrefix}${shortCaption}`, {
       enabled: true,
       animalId: GUIDE_ANIMAL.id,
-      onStart: () => setIsSpeaking(true),
-      onEnd: () => setIsSpeaking(false),
+      onStart: () => setSpeakingIndex(index),
+      onEnd: () => setSpeakingIndex((cur) => (cur === index ? null : cur)),
     });
   };
 
@@ -73,6 +85,7 @@ export function AskView({ childName, ageGroup, voiceEnabled }: AskViewProps) {
     const cleaned = question.trim();
     if (!cleaned || loading) return;
 
+    unlockAudioEngine();
     setNoticeMsg(null);
     const nextHistory = [...messages, { role: 'user' as const, text: cleaned }];
     setMessages(nextHistory);
@@ -82,12 +95,19 @@ export function AskView({ childName, ageGroup, voiceEnabled }: AskViewProps) {
       message: cleaned,
       childName,
       ageGroup,
-      history: messages.slice(-6),
+      history: messages.slice(-6).map((m) => ({ role: m.role, text: m.text })),
     });
 
-    setMessages([...nextHistory, { role: 'assistant', text: result.reply }]);
+    const shortText = shortenForVisualCard(result.reply, 2, 155);
+    const assistantMsg: ChatItem = {
+      role: 'assistant',
+      text: shortText,
+      visual: result.visual,
+    };
+    const updated = [...nextHistory, assistantMsg];
+    setMessages(updated);
     setLoading(false);
-    readReply(result.reply);
+    readCardAloud(assistantMsg, updated.length - 1, false);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -99,6 +119,7 @@ export function AskView({ childName, ageGroup, voiceEnabled }: AskViewProps) {
   };
 
   const handleMic = () => {
+    unlockAudioEngine();
     if (isListening) {
       recognitionRef.current?.stop();
       setIsListening(false);
@@ -116,6 +137,7 @@ export function AskView({ childName, ageGroup, voiceEnabled }: AskViewProps) {
     }
 
     stopAllSpeech();
+    setSpeakingIndex(null);
     const rec = new Rec();
     rec.lang = 'tr-TR';
     rec.interimResults = false;
@@ -132,16 +154,30 @@ export function AskView({ childName, ageGroup, voiceEnabled }: AskViewProps) {
     rec.onend = () => setIsListening(false);
     recognitionRef.current = rec;
     setIsListening(true);
-    rec.start();
+    try {
+      rec.start();
+    } catch {
+      setIsListening(false);
+      setNoticeMsg('Mikrofon açılamadı. Tekrar deneyebilirsin.');
+    }
   };
 
+  // Find the latest assistant reply to display as the large centered visual card
+  let latestAssistantIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].role === 'assistant') {
+      latestAssistantIdx = i;
+      break;
+    }
+  }
+
   return (
-    <section className="space-y-5 max-w-3xl mx-auto">
-      <div className="toy-card rounded-3xl p-5 flex items-center gap-4">
+    <section className="space-y-4 max-w-2xl mx-auto">
+      <div className="toy-card rounded-3xl p-4 flex items-center gap-3.5">
         <AnimalAvatar
           animal={GUIDE_ANIMAL}
           size="md"
-          animation={isSpeaking ? 'talking' : 'idle'}
+          animation={speakingIndex !== null ? 'talking' : 'idle'}
           className="border-4 border-white shadow-sm"
         />
         <div>
@@ -149,42 +185,43 @@ export function AskView({ childName, ageGroup, voiceEnabled }: AskViewProps) {
             Bilge'ye Soru Sor
           </h1>
           <p className="text-sm text-[#6E5B4C]">
-            {profile.label} seviyesine göre nazik ve öğretici yanıtlar
+            {profile.label} için görselli, etiketli ve sesli cevaplar
           </p>
         </div>
       </div>
 
-      {/* Conversation thread */}
-      <div className="space-y-3 min-h-[200px] max-h-[420px] overflow-y-auto px-1.5 pb-2">
-        {messages.map((item, idx) => (
-          <div
-            key={idx}
-            className={`flex ${item.role === 'user' ? 'justify-end' : 'justify-start'}`}
-          >
-            <div
-              className={`max-w-[85%] rounded-3xl px-5 py-3.5 text-base font-semibold leading-snug ${
-                item.role === 'user'
-                  ? 'bg-[#2B8CEE] text-white'
-                  : 'toy-card text-[#3B2B1F]'
-              }`}
-            >
-              <p>{item.text}</p>
-              {item.role === 'assistant' && (
-                <button
-                  type="button"
-                  onClick={() => readReply(item.text)}
-                  className="mt-2 inline-flex items-center gap-1.5 text-xs font-bold text-[#6F58B8] hover:underline cursor-pointer"
-                >
-                  <Volume2 className="w-4 h-4" />
-                  <span>Sesli dinle</span>
-                </button>
-              )}
+      {/* Visual answer cards stream */}
+      <div className="space-y-3 min-h-[240px] max-h-[500px] overflow-y-auto px-1 pb-2">
+        {messages.map((item, idx) => {
+          if (item.role === 'user') {
+            return (
+              <div key={idx} className="flex justify-end">
+                <div className="max-w-[85%] rounded-3xl px-5 py-3 text-base font-bold bg-[#2B8CEE] text-white leading-snug">
+                  {item.text}
+                </div>
+              </div>
+            );
+          }
+
+          const visual = item.visual ?? resolveVisualBadge('', item.text, { animalId: 'bilge' });
+          const isLatest = idx === latestAssistantIdx;
+
+          return (
+            <div key={idx} className={`flex ${isLatest ? 'justify-center' : 'justify-start'}`}>
+              <VisualAnswerCard
+                visual={visual}
+                text={item.text}
+                isSpeaking={speakingIndex === idx}
+                compact={!isLatest}
+                onSpeak={() => readCardAloud(item, idx, true)}
+              />
             </div>
-          </div>
-        ))}
+          );
+        })}
+
         {loading && (
-          <div className="flex justify-start">
-            <div className="toy-card rounded-3xl px-5 py-3.5 text-base font-bold text-[#6E5B4C]">
+          <div className="flex justify-center">
+            <div className="toy-card rounded-3xl px-6 py-4 text-base font-display font-bold text-[#6E5B4C]">
               Bilge düşünüyor...
             </div>
           </div>
@@ -234,7 +271,7 @@ export function AskView({ childName, ageGroup, voiceEnabled }: AskViewProps) {
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder="Merak ettiğin bir şeyi sor..."
+          placeholder="Örn: Aslan, Elma, İtfaiye..."
           className="flex-1 min-h-[52px] rounded-2xl border-2 border-[#ECE2D2] bg-white px-4 text-base font-semibold text-[#3B2B1F] focus:outline-none focus:border-[#2B8CEE]"
         />
         <button

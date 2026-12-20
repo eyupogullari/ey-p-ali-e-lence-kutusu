@@ -3,12 +3,14 @@ import { Mic, MicOff, PhoneOff, Send, Volume2, VolumeX } from 'lucide-react';
 import type { AgeGroup, AnimalCharacter } from '../data/animals';
 import { formatCallTimer } from '../game/gameLogic';
 import { askDualModeAI } from '../utils/aiMemory';
+import { shortenForVisualCard, type VisualBadge } from '../utils/visualCards';
 import { AnimalAvatar } from './AnimalAvatar';
-import { speakText, stopAllSpeech } from '../utils/sound';
+import { speakText, stopAllSpeech, unlockAudioEngine } from '../utils/sound';
 
 interface CallMessage {
   role: 'user' | 'assistant';
   text: string;
+  visual?: VisualBadge;
 }
 
 interface ActiveCallOverlayProps {
@@ -50,6 +52,7 @@ export function ActiveCallOverlay({
   const [inputText, setInputText] = useState('');
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const [starAwarded, setStarAwarded] = useState(false);
+  const [badgeImgError, setBadgeImgError] = useState(false);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const didGreetRef = useRef(false);
 
@@ -73,21 +76,29 @@ export function ActiveCallOverlay({
   }, []);
 
   const readAloud = useCallback(
-    (text: string) => {
-      if (!voiceEnabled) return;
-      speakText(text, {
+    (text: string, visual?: VisualBadge, forceSpeak = false) => {
+      if (!forceSpeak && !voiceEnabled) return;
+      unlockAudioEngine();
+      const shortText = shortenForVisualCard(text, 2, 155);
+      const labelPrefix =
+        visual?.label && visual.label !== animal.species.toLocaleUpperCase('tr-TR')
+          ? `${visual.label}. `
+          : '';
+      speakText(`${labelPrefix}${shortText}`, {
         enabled: true,
         animalId: animal.id,
         onStart: () => setIsSpeaking(true),
         onEnd: () => setIsSpeaking(false),
       });
     },
-    [animal.id, voiceEnabled]
+    [animal.id, animal.species, voiceEnabled]
   );
 
   const sendToAnimal = useCallback(
     async (text: string, isGreeting = false) => {
+      unlockAudioEngine();
       setNoticeMsg(null);
+      setBadgeImgError(false);
       setLoading(true);
       const nextHistory = isGreeting ? [] : [...messages, { role: 'user' as const, text }];
       if (!isGreeting) {
@@ -99,7 +110,7 @@ export function ActiveCallOverlay({
         childName,
         ageGroup,
         isGreeting,
-        history: messages.slice(-6),
+        history: messages.slice(-6).map((m) => ({ role: m.role, text: m.text })),
         animal: {
           id: animal.id,
           name: animal.name,
@@ -109,9 +120,10 @@ export function ActiveCallOverlay({
         },
       });
 
-      setMessages([...nextHistory, { role: 'assistant', text: result.reply }]);
+      const shortReply = shortenForVisualCard(result.reply, 2, 155);
+      setMessages([...nextHistory, { role: 'assistant', text: shortReply, visual: result.visual }]);
       setLoading(false);
-      readAloud(result.reply);
+      readAloud(shortReply, result.visual, false);
 
       if (!isGreeting && !starAwarded) {
         setStarAwarded(true);
@@ -237,24 +249,54 @@ export function ActiveCallOverlay({
           ))}
         </div>
 
-        {/* Speech bubble */}
-        <div className="toy-card rounded-3xl p-5 mt-3 w-full max-w-lg text-center min-h-[96px] flex flex-col justify-center">
+        {/* Speech bubble with visual topic badge + big label */}
+        <div className="toy-card rounded-3xl p-5 mt-3 w-full max-w-lg text-center min-h-[104px] flex flex-col items-center justify-center">
           {loading && !latestReply ? (
             <p className="text-lg font-bold text-[#6E5B4C]">{animal.name} açıyor...</p>
           ) : (
-            <p className="text-lg sm:text-xl font-bold text-[#3B2B1F] leading-snug">
-              {latestReply?.text || animal.greetingFallback}
-            </p>
+            <>
+              {latestReply?.visual &&
+                latestReply.visual.label !== animal.species.toLocaleUpperCase('tr-TR') && (
+                  <div className="mb-2.5 flex items-center justify-center gap-3">
+                    <span
+                      className="w-14 h-14 rounded-2xl flex items-center justify-center overflow-hidden border-2 border-white shadow-sm shrink-0"
+                      style={{ backgroundColor: latestReply.visual.bgColor }}
+                    >
+                      {latestReply.visual.imageUrl && !badgeImgError ? (
+                        <img
+                          src={latestReply.visual.imageUrl}
+                          alt={latestReply.visual.label}
+                          onError={() => setBadgeImgError(true)}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <span className="text-4xl leading-none select-none" role="img" aria-label={latestReply.visual.label}>
+                          {latestReply.visual.emoji || '🌟'}
+                        </span>
+                      )}
+                    </span>
+                    <span
+                      className="font-display text-2xl font-bold tracking-wide"
+                      style={{ color: latestReply.visual.accentColor }}
+                    >
+                      {latestReply.visual.label}
+                    </span>
+                  </div>
+                )}
+              <p className="text-lg sm:text-xl font-bold text-[#3B2B1F] leading-snug">
+                {latestReply?.text || animal.greetingFallback}
+              </p>
+            </>
           )}
           {latestReply && (
             <button
               type="button"
-              onClick={() => readAloud(latestReply.text)}
-              className="mt-2 self-center inline-flex items-center gap-1.5 text-sm font-bold hover:underline min-h-[36px] cursor-pointer"
-              style={{ color: animal.accentHex }}
+              onClick={() => readAloud(latestReply.text, latestReply.visual, true)}
+              className="mt-3 min-h-[44px] px-4 rounded-2xl inline-flex items-center gap-1.5 text-sm font-bold text-white cursor-pointer"
+              style={{ backgroundColor: animal.accentHex }}
             >
               <Volume2 className="w-4 h-4" />
-              <span>Tekrar dinle</span>
+              <span>{isSpeaking ? 'Okunuyor...' : 'Sesli Dinle'}</span>
             </button>
           )}
         </div>

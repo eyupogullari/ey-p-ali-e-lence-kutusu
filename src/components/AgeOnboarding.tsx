@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, ArrowRight } from 'lucide-react';
+import { Check, ShieldCheck } from 'lucide-react';
 import { ANIMALS, type AgeGroup } from '../data/animals';
 import { AGE_PROFILES } from '../game/gameLogic';
 import { AnimalAvatar } from './AnimalAvatar';
@@ -119,9 +119,12 @@ export function AgeOnboarding({ initialName, initialAge, onComplete }: AgeOnboar
             type="submit"
             className="toy-btn-coral mt-7 w-full min-h-[58px] rounded-2xl font-display text-xl font-bold flex items-center justify-center gap-2 cursor-pointer"
           >
-            <span>Hadi Başlayalım</span>
-            <ArrowRight className="w-6 h-6" />
+            <ShieldCheck className="w-6 h-6" />
+            <span>Çocuk Modunu Başlat</span>
           </button>
+          <p className="mt-2.5 text-center text-xs font-bold text-[#6E5B4C]">
+            Tam ekran ve geri tuşu koruması otomatik devreye girer.
+          </p>
         </form>
       </div>
     </div>

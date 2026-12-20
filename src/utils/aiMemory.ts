@@ -6,17 +6,78 @@ import {
   type OfflineQAEntry,
 } from '../data/offlineKnowledge';
 
+import {
+  isSafeImageUrl,
+  resolveVisualBadge,
+  type VisualBadge,
+} from './visualCards';
+
+export type AIProviderId = 'gemini' | 'openai' | 'nvidia' | 'custom';
+
+export interface AIProviderMeta {
+  id: AIProviderId;
+  label: string;
+  defaultModel: string;
+  endpointLabel: string;
+  defaultBaseUrl: string;
+  keyPlaceholder: string;
+}
+
+export const AI_PROVIDERS: AIProviderMeta[] = [
+  {
+    id: 'gemini',
+    label: 'Google Gemini',
+    defaultModel: 'gemini-helium',
+    endpointLabel: 'Google Gemini Interactions API',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    keyPlaceholder: 'AIza...',
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI (ChatGPT)',
+    defaultModel: 'gpt-4o-mini',
+    endpointLabel: 'OpenAI Chat Completions API',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    keyPlaceholder: 'sk-...',
+  },
+  {
+    id: 'nvidia',
+    label: 'NVIDIA API',
+    defaultModel: 'meta/llama-3.1-8b-instruct',
+    endpointLabel: 'NVIDIA NIM API',
+    defaultBaseUrl: 'https://integrate.api.nvidia.com/v1',
+    keyPlaceholder: 'nvapi-...',
+  },
+  {
+    id: 'custom',
+    label: 'OpenRouter / Özel Uyumlu API',
+    defaultModel: 'google/gemini-2.0-flash-001',
+    endpointLabel: 'OpenAI uyumlu Base URL',
+    defaultBaseUrl: 'https://openrouter.ai/api/v1',
+    keyPlaceholder: 'sk-or-...',
+  },
+];
+
+export interface AIProviderConfig {
+  provider: AIProviderId;
+  apiKey: string;
+  model: string;
+  customBaseUrl: string;
+}
+
 export interface SavedMemoryEntry {
   id: string;
   question: string;
   answer: string;
   ageGroup: AgeGroup;
   animalId?: string;
+  visual?: VisualBadge;
   createdAt: number;
 }
 
 export const MEMORY_STORAGE_KEY = 'eyup_ali_ai_memory_v1';
 export const API_KEY_STORAGE_KEY = 'eyup_ali_gemini_key_v1';
+export const AI_CONFIG_STORAGE_KEY = 'eyup_ali_ai_config_v1';
 const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
 const TR_WIKIPEDIA_API_URL = 'https://tr.wikipedia.org/w/api.php';
 const MAX_SAVED_ITEMS = 120;
@@ -335,13 +396,16 @@ interface WikiApiPage {
   title?: string;
   extract?: string;
   index?: number;
+  thumbnail?: {
+    source?: string;
+  };
 }
 
 export async function fetchTurkishWikipediaAnswer(
   question: string,
   ageGroup: AgeGroup,
   options: { animalName?: string; fetchImpl?: typeof fetch } = {}
-): Promise<{ title: string; reply: string } | null> {
+): Promise<{ title: string; reply: string; imageUrl?: string } | null> {
   const searchQuery = extractWikiSearchQuery(question);
   if (!searchQuery) return null;
 
@@ -351,8 +415,8 @@ export async function fetchTurkishWikipediaAnswer(
   const url =
     `${TR_WIKIPEDIA_API_URL}?action=query&generator=search` +
     `&gsrsearch=${encodeURIComponent(searchQuery)}` +
-    `&gsrlimit=3&gsrnamespace=0&prop=extracts&exintro=1&explaintext=1&exsentences=3` +
-    `&redirects=1&format=json&origin=*`;
+    `&gsrlimit=3&gsrnamespace=0&prop=extracts|pageimages&piprop=thumbnail&pithumbsize=320` +
+    `&exintro=1&explaintext=1&exsentences=3&redirects=1&format=json&origin=*`;
 
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timeout = controller ? setTimeout(() => controller.abort(), 6000) : null;
@@ -371,9 +435,12 @@ export async function fetchTurkishWikipediaAnswer(
       if (!title || !extract) continue;
       if (!isChildSafeWikiText(title, extract)) continue;
       if (!hasWikiRelevance(searchQuery, title, extract)) continue;
+      const rawThumb = page.thumbnail?.source;
+      const imageUrl = isSafeImageUrl(rawThumb) ? rawThumb : undefined;
       return {
         title,
         reply: formatWikiForAge(title, extract, ageGroup, options.animalName),
+        imageUrl,
       };
     }
     return null;
@@ -444,36 +511,101 @@ export function clearSavedMemory(): void {
   }
 }
 
-export function loadApiKey(): string {
+export function getProviderMeta(provider: AIProviderId): AIProviderMeta {
+  return AI_PROVIDERS.find((p) => p.id === provider) ?? AI_PROVIDERS[0];
+}
+
+export function getDefaultAIConfig(provider: AIProviderId = 'gemini'): AIProviderConfig {
+  const meta = getProviderMeta(provider);
+  return {
+    provider: meta.id,
+    apiKey: '',
+    model: meta.defaultModel,
+    customBaseUrl: meta.id === 'custom' ? meta.defaultBaseUrl : '',
+  };
+}
+
+export function loadAIConfig(): AIProviderConfig {
   try {
-    return (localStorage.getItem(API_KEY_STORAGE_KEY) ?? '').trim();
+    const raw = localStorage.getItem(AI_CONFIG_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<AIProviderConfig>;
+      const provider: AIProviderId =
+        parsed.provider === 'gemini' ||
+        parsed.provider === 'openai' ||
+        parsed.provider === 'nvidia' ||
+        parsed.provider === 'custom'
+          ? parsed.provider
+          : 'gemini';
+      const meta = getProviderMeta(provider);
+      return {
+        provider,
+        apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '',
+        model: typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : meta.defaultModel,
+        customBaseUrl: typeof parsed.customBaseUrl === 'string' && parsed.customBaseUrl.trim()
+          ? parsed.customBaseUrl.trim()
+          : provider === 'custom'
+            ? meta.defaultBaseUrl
+            : '',
+      };
+    }
+    // Backward compatibility with legacy Gemini-only storage key
+    const legacyKey = (localStorage.getItem(API_KEY_STORAGE_KEY) ?? '').trim();
+    return {
+      ...getDefaultAIConfig('gemini'),
+      apiKey: legacyKey,
+    };
   } catch {
-    return '';
+    return getDefaultAIConfig('gemini');
   }
 }
 
-export function saveApiKey(key: string): void {
-  const cleaned = key.trim();
+export function saveAIConfig(config: AIProviderConfig): void {
+  const meta = getProviderMeta(config.provider);
+  const cleaned: AIProviderConfig = {
+    provider: meta.id,
+    apiKey: config.apiKey.trim(),
+    model: config.model.trim() || meta.defaultModel,
+    customBaseUrl: config.customBaseUrl.trim() || (meta.id === 'custom' ? meta.defaultBaseUrl : ''),
+  };
   try {
-    if (!cleaned) {
+    localStorage.setItem(AI_CONFIG_STORAGE_KEY, JSON.stringify(cleaned));
+    if (cleaned.provider === 'gemini' && cleaned.apiKey) {
+      localStorage.setItem(API_KEY_STORAGE_KEY, cleaned.apiKey);
+    } else if (!cleaned.apiKey) {
       localStorage.removeItem(API_KEY_STORAGE_KEY);
-    } else {
-      localStorage.setItem(API_KEY_STORAGE_KEY, cleaned);
     }
   } catch {
-    // Ignore
+    // Ignore storage errors
   }
 }
 
-export function clearApiKey(): void {
+export function clearAIConfigKey(): AIProviderConfig {
+  const current = loadAIConfig();
+  const next = { ...current, apiKey: '' };
+  saveAIConfig(next);
   try {
     localStorage.removeItem(API_KEY_STORAGE_KEY);
   } catch {
     // Ignore
   }
+  return next;
 }
 
-/* ---------- Live Gemini REST call (client-side dual-mode) ---------- */
+export function loadApiKey(): string {
+  return loadAIConfig().apiKey;
+}
+
+export function saveApiKey(key: string): void {
+  const current = loadAIConfig();
+  saveAIConfig({ ...current, apiKey: key });
+}
+
+export function clearApiKey(): void {
+  clearAIConfigKey();
+}
+
+/* ---------- Live Multi-Provider AI calls (client-side optional) ---------- */
 
 function getAgeSystemPrompt(ageGroup: AgeGroup): string {
   switch (ageGroup) {
@@ -482,11 +614,37 @@ function getAgeSystemPrompt(ageGroup: AgeGroup): string {
     case '1-2':
       return 'Çocuk 1-2 yaşında. Çok basit 1-2 kısa cümle kur. Renk, ses veya basit hareket öner.';
     case '2-3':
-      return 'Çocuk 2-3 yaşında. Eğlenceli, sıcak ve merak uyandıran 2 kısa cümle kur. Bazen kolay bir soru sor.';
+      return 'Çocuk 2-3 yaşında. Eğlenceli, sıcak ve merak uyandıran en fazla 2 kısa cümle kur.';
     case '3-4':
     default:
-      return 'Çocuk 3-4 yaşında. Sıcak, öğretici ve hayal gücünü destekleyen 2-3 kısa cümle kur. Küçük bir keşif bilgisi veya bilmece ekleyebilirsin.';
+      return 'Çocuk 3-4 yaşında. Sıcak, öğretici ve hayal gücünü destekleyen en fazla 2 kısa cümle kur.';
   }
+}
+
+export function parseLabeledAIReply(rawText: string): { visualLabel?: string; reply: string } {
+  const trimmed = rawText.replace(/\*\*/g, '').trim();
+  const match = trimmed.match(/^\[\s*(?:ETİKET|ETIKET)\s*:\s*([^\]]{1,28})\s*\]\s*/i);
+  if (match) {
+    const label = match[1].trim();
+    const rest = trimmed.slice(match[0].length).trim();
+    return {
+      visualLabel: label || undefined,
+      reply: rest || label,
+    };
+  }
+  return { reply: trimmed };
+}
+
+export function buildChatCompletionsUrl(provider: AIProviderId, customBaseUrl = ''): string | null {
+  if (provider === 'openai') return 'https://api.openai.com/v1/chat/completions';
+  if (provider === 'nvidia') return 'https://integrate.api.nvidia.com/v1/chat/completions';
+  if (provider === 'custom') {
+    const base = (customBaseUrl || 'https://openrouter.ai/api/v1').trim().replace(/\/+$/, '');
+    if (!base.startsWith('https://')) return null;
+    if (base.endsWith('/chat/completions')) return base;
+    return `${base}/chat/completions`;
+  }
+  return null;
 }
 
 function extractTextFromInteraction(payload: unknown): string {
@@ -514,62 +672,158 @@ function extractTextFromInteraction(payload: unknown): string {
   return '';
 }
 
+function extractTextFromChatCompletion(payload: unknown): string {
+  if (!payload || typeof payload !== 'object') return '';
+  const obj = payload as {
+    choices?: Array<{ message?: { content?: unknown } }>;
+  };
+  const content = obj.choices?.[0]?.message?.content;
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (part && typeof part === 'object' && 'text' in part && typeof part.text === 'string' ? part.text : ''))
+      .join('')
+      .trim();
+  }
+  return '';
+}
+
 async function callGeminiDirect(params: {
   apiKey: string;
+  model: string;
   systemInstruction: string;
   prompt: string;
+  fetchImpl?: typeof fetch;
 }): Promise<string> {
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 12000);
+  const fetchFn = params.fetchImpl ?? fetch;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
   try {
-    const res = await fetch(GEMINI_INTERACTIONS_URL, {
+    const res = await fetchFn(GEMINI_INTERACTIONS_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'x-goog-api-key': params.apiKey,
       },
       body: JSON.stringify({
-        model: 'gemini-helium',
+        model: params.model || 'gemini-helium',
         input: params.prompt,
         system_instruction: params.systemInstruction,
         generation_config: { thinking_level: 'minimal' },
         store: false,
       }),
-      signal: controller.signal,
+      signal: controller?.signal,
     });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     const reply = extractTextFromInteraction(data);
     if (!reply) throw new Error('Empty reply');
     return reply;
   } finally {
-    window.clearTimeout(timeout);
+    if (timeout) clearTimeout(timeout);
   }
 }
 
-export async function testGeminiApiKey(apiKey: string): Promise<{ ok: boolean; message: string }> {
-  const cleaned = apiKey.trim();
-  if (!cleaned) {
-    return { ok: false, message: 'Lütfen önce geçerli bir Gemini API anahtarı girin.' };
+async function callOpenAICompatibleDirect(params: {
+  provider: AIProviderId;
+  apiKey: string;
+  model: string;
+  customBaseUrl: string;
+  systemInstruction: string;
+  prompt: string;
+  fetchImpl?: typeof fetch;
+}): Promise<string> {
+  const endpoint = buildChatCompletionsUrl(params.provider, params.customBaseUrl);
+  if (!endpoint) throw new Error('Invalid endpoint URL');
+  const fetchFn = params.fetchImpl ?? fetch;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
+  try {
+    const meta = getProviderMeta(params.provider);
+    const res = await fetchFn(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: params.model || meta.defaultModel,
+        messages: [
+          { role: 'system', content: params.systemInstruction },
+          { role: 'user', content: params.prompt },
+        ],
+        max_tokens: 180,
+        temperature: 0.65,
+      }),
+      signal: controller?.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const reply = extractTextFromChatCompletion(data);
+    if (!reply) throw new Error('Empty reply');
+    return reply;
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
+async function callConfiguredProvider(params: {
+  config: AIProviderConfig;
+  systemInstruction: string;
+  prompt: string;
+  fetchImpl?: typeof fetch;
+}): Promise<string> {
+  if (params.config.provider === 'gemini') {
+    return callGeminiDirect({
+      apiKey: params.config.apiKey,
+      model: params.config.model,
+      systemInstruction: params.systemInstruction,
+      prompt: params.prompt,
+      fetchImpl: params.fetchImpl,
+    });
+  }
+  return callOpenAICompatibleDirect({
+    provider: params.config.provider,
+    apiKey: params.config.apiKey,
+    model: params.config.model,
+    customBaseUrl: params.config.customBaseUrl,
+    systemInstruction: params.systemInstruction,
+    prompt: params.prompt,
+    fetchImpl: params.fetchImpl,
+  });
+}
+
+export async function testAIProviderConfig(
+  config: AIProviderConfig
+): Promise<{ ok: boolean; message: string }> {
+  const cleanedKey = config.apiKey.trim();
+  if (!cleanedKey) {
+    return { ok: false, message: 'Lütfen önce geçerli bir API anahtarı girin.' };
+  }
+  if (config.provider === 'custom' && !buildChatCompletionsUrl('custom', config.customBaseUrl)) {
+    return { ok: false, message: 'Özel API adresi https:// ile başlamalıdır.' };
   }
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return { ok: false, message: 'Test için internet bağlantısı gerekiyor.' };
   }
   try {
-    await callGeminiDirect({
-      apiKey: cleaned,
+    await callConfiguredProvider({
+      config: { ...config, apiKey: cleanedKey },
       systemInstruction: 'Sadece "Merhaba!" yaz.',
       prompt: 'Test',
     });
-    return { ok: true, message: 'Bağlantı başarılı! Canlı yapay zeka aktif.' };
+    const meta = getProviderMeta(config.provider);
+    return { ok: true, message: `${meta.label} bağlantısı başarılı! Canlı yanıt aktif.` };
   } catch {
     return {
       ok: false,
-      message: 'Anahtar doğrulanamadı. Lütfen anahtarınızı ve internet bağlantınızı kontrol edin.',
+      message: 'Bağlantı doğrulanamadı. Anahtarı, model adını ve internet bağlantınızı kontrol edin.',
     };
   }
+}
+
+export async function testGeminiApiKey(apiKey: string): Promise<{ ok: boolean; message: string }> {
+  return testAIProviderConfig({ ...getDefaultAIConfig('gemini'), apiKey });
 }
 
 export interface DualModeAIRequest {
@@ -589,11 +843,13 @@ export interface DualModeAIRequest {
 
 export interface DualModeAIResult {
   reply: string;
-  source: 'gemini' | 'wikipedia' | 'memory' | 'offline';
+  visual: VisualBadge;
+  source: 'gemini' | 'openai' | 'nvidia' | 'custom' | 'wikipedia' | 'memory' | 'offline';
 }
 
 export interface DualModeAIDeps {
   apiKey?: string;
+  aiConfig?: AIProviderConfig;
   isOnline?: boolean;
   savedMemory?: SavedMemoryEntry[];
   fetchImpl?: typeof fetch;
@@ -604,7 +860,11 @@ export async function askDualModeAI(
   req: DualModeAIRequest,
   deps: DualModeAIDeps = {}
 ): Promise<DualModeAIResult> {
-  const apiKey = (deps.apiKey !== undefined ? deps.apiKey : loadApiKey()).trim();
+  const baseConfig = deps.aiConfig ?? loadAIConfig();
+  const activeConfig: AIProviderConfig = {
+    ...baseConfig,
+    apiKey: (deps.apiKey !== undefined ? deps.apiKey : baseConfig.apiKey).trim(),
+  };
   const isOnline = deps.isOnline !== undefined
     ? deps.isOnline
     : typeof navigator === 'undefined'
@@ -615,8 +875,8 @@ export async function askDualModeAI(
     saveMemoryEntry(entry);
   });
 
-  // 1. If online & parent configured an optional Gemini API key, ask Gemini directly!
-  if (isOnline && apiKey) {
+  // 1. If online & parent configured an optional API key, call the selected provider directly!
+  if (isOnline && activeConfig.apiKey) {
     try {
       const personaHeader = req.animal
         ? `Sen "${req.animal.name}" adlı ${req.animal.species}sin (${req.animal.shortDesc}). Şu an telefonda "${req.childName}" ile konuşuyorsun. Ara sıra doğal olarak "${req.animal.soundLabel}" sesini kullan.`
@@ -626,6 +886,9 @@ export async function askDualModeAI(
         personaHeader,
         'Sadece Türkçe konuş.',
         getAgeSystemPrompt(req.ageGroup),
+        req.isGreeting
+          ? 'Sadece sıcak bir selam ver.'
+          : 'Yanıtının en başına mutlaka tek veya iki kelimelik büyük harfli görsel etiketini "[ETİKET: KELİME]" biçiminde ekle (örneğin [ETİKET: ASLAN] veya [ETİKET: KIRMIZI ELMA]). Hemen ardından en fazla 1-2 kısa cümle yaz.',
         'Güvenlik: Asla korkutucu, şiddet içeren, olumsuz veya yetişkin konularından bahsetme. Markdown, yıldız işareti veya liste kullanma. Sesli okunmaya uygun doğal konuşma dili kullan.',
       ].join(' ');
 
@@ -640,23 +903,30 @@ export async function askDualModeAI(
           ? `Önceki kısa sohbet:\n${historyText}\n\n${req.childName}: ${req.message}\n\nKısa ve tatlı bir yanıt ver:`
           : `${req.childName}: "${req.message}". Kısa, sıcak ve yaşına uygun yanıt ver.`;
 
-      const reply = await callGeminiDirect({
-        apiKey,
+      const rawReply = await callConfiguredProvider({
+        config: activeConfig,
         systemInstruction,
         prompt,
+        fetchImpl: deps.fetchImpl,
       });
 
-      // Save every new non-greeting Q&A pair into phone's localStorage memory
+      const parsed = parseLabeledAIReply(rawReply);
+      const visual = resolveVisualBadge(req.message, parsed.reply, {
+        explicitLabel: parsed.visualLabel,
+        animalId: req.animal?.id,
+      });
+
       if (!req.isGreeting && req.message.trim()) {
         persistMemory({
           question: req.message.trim(),
-          answer: reply,
+          answer: parsed.reply,
           ageGroup: req.ageGroup,
           animalId: req.animal?.id,
+          visual,
         });
       }
 
-      return { reply, source: 'gemini' };
+      return { reply: parsed.reply, visual, source: activeConfig.provider };
     } catch {
       // Smoothly fall through to local memory / Wikipedia / offline bank without error!
     }
@@ -668,54 +938,86 @@ export async function askDualModeAI(
       animalId: req.animal.id,
       isGreeting: true,
     });
-    if (req.childName && !localGreeting.reply.includes(req.childName)) {
-      return {
-        reply: localGreeting.reply.replace('Merhaba', `Merhaba ${req.childName}`),
-        source: localGreeting.source,
-      };
-    }
-    return localGreeting;
+    const text = req.childName && !localGreeting.reply.includes(req.childName)
+      ? localGreeting.reply.replace('Merhaba', `Merhaba ${req.childName}`)
+      : localGreeting.reply;
+    return {
+      reply: text,
+      visual: resolveVisualBadge(req.animal.species, text, { animalId: req.animal.id }),
+      source: localGreeting.source,
+    };
   }
 
   // 2. Check saved localStorage memory FIRST (instant & works completely offline)
   const memoryMatch = findSavedMemoryMatch(req.message, req.ageGroup, savedMemory, req.animal?.id);
   if (memoryMatch) {
-    return { reply: memoryMatch.answer, source: 'memory' };
+    return {
+      reply: memoryMatch.answer,
+      visual: memoryMatch.visual ?? resolveVisualBadge(req.message, memoryMatch.answer, { animalId: req.animal?.id }),
+      source: 'memory',
+    };
   }
 
   // 3. Phone-call animal keyword phrases (e.g., "havuç", "miyav", "şarkı söyle")
   const animalKeywordReply = findAnimalKeywordReply(req.message, req.animal?.id);
   if (animalKeywordReply) {
-    return { reply: animalKeywordReply, source: 'offline' };
+    return {
+      reply: animalKeywordReply,
+      visual: resolveVisualBadge(req.message, animalKeywordReply, { animalId: req.animal?.id }),
+      source: 'offline',
+    };
   }
 
   // 4. Built-in conversational / exact curated toddler questions (riddles, lullabies, games)
   const bankMatch = findOfflineBankMatch(req.message, req.ageGroup, OFFLINE_QA_BANK);
   if (bankMatch && (bankMatch.score >= 40 || isConversationalPrompt(req.message))) {
-    return { reply: bankMatch.entry.answer, source: 'offline' };
+    return {
+      reply: bankMatch.entry.answer,
+      visual: resolveVisualBadge(req.message, bankMatch.entry.answer, {
+        animalId: bankMatch.entry.animalId ?? req.animal?.id,
+      }),
+      source: 'offline',
+    };
   }
 
-  // 5. Keyless Online Learning Engine: free Turkish Wikipedia public API (when online & no API key)
+  // 5. Keyless Online Learning Engine: free Turkish Wikipedia + Wikimedia Commons thumbnail
   if (isOnline && req.message.trim()) {
     const wiki = await fetchTurkishWikipediaAnswer(req.message, req.ageGroup, {
       animalName: req.animal?.name,
       fetchImpl: deps.fetchImpl,
     });
     if (wiki) {
+      const visual = resolveVisualBadge(req.message, wiki.reply, {
+        wikiTitle: wiki.title,
+        wikiImageUrl: wiki.imageUrl,
+        animalId: req.animal?.id,
+      });
       persistMemory({
         question: req.message.trim(),
         answer: wiki.reply,
         ageGroup: req.ageGroup,
         animalId: req.animal?.id,
+        visual,
       });
-      return { reply: wiki.reply, source: 'wikipedia' };
+      return { reply: wiki.reply, visual, source: 'wikipedia' };
     }
   }
 
   // 6. Seamless offline / not-found fallback from built-in age-appropriate pool
   if (bankMatch) {
-    return { reply: bankMatch.entry.answer, source: 'offline' };
+    return {
+      reply: bankMatch.entry.answer,
+      visual: resolveVisualBadge(req.message, bankMatch.entry.answer, {
+        animalId: bankMatch.entry.animalId ?? req.animal?.id,
+      }),
+      source: 'offline',
+    };
   }
 
-  return { reply: getGeneralFallback(req.ageGroup, req.animal?.id), source: 'offline' };
+  const fallbackText = getGeneralFallback(req.ageGroup, req.animal?.id);
+  return {
+    reply: fallbackText,
+    visual: resolveVisualBadge(req.message, fallbackText, { animalId: req.animal?.id }),
+    source: 'offline',
+  };
 }

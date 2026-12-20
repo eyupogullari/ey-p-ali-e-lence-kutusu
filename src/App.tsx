@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Gamepad2, Home, MessageCircleHeart, Phone, Settings, Star } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Gamepad2, Home, Lock, MessageCircleHeart, Phone, Settings, Star } from 'lucide-react';
 import {
   ANIMALS,
   DEFAULT_SETTINGS,
@@ -17,12 +17,30 @@ import { AskView } from './components/AskView';
 import { IncomingCallOverlay } from './components/IncomingCallOverlay';
 import { ActiveCallOverlay } from './components/ActiveCallOverlay';
 import { ParentSettingsModal } from './components/ParentSettingsModal';
+import { AdultLockModal } from './components/AdultLockModal';
 import { OfflineBanner } from './components/OfflineBanner';
 import { PWAInstallButton } from './components/PWAInstallButton';
-import { playDialTone, playTapSound } from './utils/sound';
+import { playDialTone, playTapSound, unlockAudioEngine } from './utils/sound';
+import {
+  exitAppFullscreen,
+  isFullscreenActive,
+  pushBackGuardState,
+  requestAppFullscreen,
+} from './utils/childLock';
 
 const SETTINGS_KEY = 'eyup_ali_settings_v1';
 const STARS_KEY = 'eyup_ali_stars_v1';
+const CHILD_LOCK_KEY = 'eyup_ali_child_lock_v1';
+
+function loadChildLock(): boolean {
+  try {
+    const raw = localStorage.getItem(CHILD_LOCK_KEY);
+    if (raw === null) return true;
+    return raw !== '0';
+  } catch {
+    return true;
+  }
+}
 
 function loadSettings(): AppSettings {
   try {
@@ -62,11 +80,22 @@ function loadStars(): number {
   }
 }
 
+function hasAutostartParam(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.location || !window.location.search) return false;
+    if (typeof URLSearchParams !== 'undefined') {
+      return new URLSearchParams(window.location.search).get('autostart') === '1';
+    }
+    return window.location.search.indexOf('autostart=1') !== -1;
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
   const [settings, setSettings] = useState<AppSettings>(() => {
     const loaded = loadSettings();
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('autostart') === '1' && !loaded.ageGroup) {
+    if (hasAutostartParam() && !loaded.ageGroup) {
       return { ...loaded, ageGroup: '2-3' };
     }
     return loaded;
@@ -74,17 +103,72 @@ export default function App() {
   const [stars, setStars] = useState<number>(loadStars);
   const [activeTab, setActiveTab] = useState<AppTab>('home');
   const [showOnboarding, setShowOnboarding] = useState<boolean>(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('autostart') === '1') return false;
+    if (hasAutostartParam()) return false;
     return !loadSettings().ageGroup;
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsPreUnlocked, setSettingsPreUnlocked] = useState(false);
+  const [childLockActive, setChildLockActive] = useState<boolean>(loadChildLock);
+  const [adultLockReason, setAdultLockReason] = useState<'settings' | 'exit' | null>(null);
   const [incomingAnimal, setIncomingAnimal] = useState<AnimalCharacter | null>(null);
   const [activeCallAnimal, setActiveCallAnimal] = useState<AnimalCharacter | null>(null);
   const [secondsUntilRing, setSecondsUntilRing] = useState<number>(() => loadSettings().autoRingIntervalSec);
 
   const ageGroup: AgeGroup = settings.ageGroup ?? '2-3';
   const profile = getAgeProfile(ageGroup);
+
+  const setChildLockPersisted = useCallback((enabled: boolean) => {
+    setChildLockActive(enabled);
+    try {
+      localStorage.setItem(CHILD_LOCK_KEY, enabled ? '1' : '0');
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const guardPushedRef = useRef(false);
+
+  const activateChildLock = useCallback(() => {
+    setChildLockPersisted(true);
+    unlockAudioEngine();
+    requestAppFullscreen();
+    if (!guardPushedRef.current) {
+      pushBackGuardState();
+      guardPushedRef.current = true;
+    }
+  }, [setChildLockPersisted]);
+
+  // Browser back-button guard + gentle fullscreen re-entry when Child Lock is active
+  useEffect(() => {
+    if (showOnboarding || !childLockActive) {
+      guardPushedRef.current = false;
+      return;
+    }
+
+    if (!guardPushedRef.current) {
+      pushBackGuardState();
+      guardPushedRef.current = true;
+    }
+
+    const handlePopState = () => {
+      pushBackGuardState();
+      guardPushedRef.current = true;
+      setAdultLockReason((cur) => cur ?? 'exit');
+    };
+
+    const handleFirstPlayTouch = () => {
+      if (!settingsOpen && !adultLockReason && !isFullscreenActive()) {
+        requestAppFullscreen();
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('pointerdown', handleFirstPlayTouch, { passive: true });
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('pointerdown', handleFirstPlayTouch);
+    };
+  }, [adultLockReason, childLockActive, settingsOpen, showOnboarding]);
 
   const saveSettings = useCallback((next: AppSettings) => {
     setSettings(next);
@@ -160,6 +244,7 @@ export default function App() {
           playTapSound(settings.sfxEnabled);
           saveSettings({ ...settings, childName: name, ageGroup: chosenAge });
           setShowOnboarding(false);
+          activateChildLock();
         }}
       />
     );
@@ -175,7 +260,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#FAF6EF] text-[#3B2B1F] flex flex-col">
       {/* Top Bar (3-zone on desktop, compact 52px on mobile) */}
-      <header className="sticky top-0 z-30 bg-[#FAF6EF]/92 backdrop-blur-md border-b border-[#ECE2D2]">
+      <header className="sticky top-0 z-30 header-surface backdrop-blur-md border-b border-[#ECE2D2]">
         <div className="max-w-6xl mx-auto px-4 h-14 sm:h-16 flex items-center justify-between gap-4 sm:gap-8">
           <button
             type="button"
@@ -212,11 +297,23 @@ export default function App() {
             </span>
             <button
               type="button"
-              onClick={() => setSettingsOpen(true)}
-              aria-label="Aile ayarlarını aç"
-              className="min-w-[44px] min-h-[44px] rounded-2xl bg-white border border-[#ECE2D2] flex items-center justify-center text-[#3B2B1F] hover:border-[#F5B700] cursor-pointer"
+              onClick={() => {
+                if (childLockActive) {
+                  setAdultLockReason('settings');
+                } else {
+                  setSettingsPreUnlocked(false);
+                  setSettingsOpen(true);
+                }
+              }}
+              aria-label={childLockActive ? 'Yetişkin kilidi ve ayarlar' : 'Aile ayarlarını aç'}
+              title={childLockActive ? 'Yetişkin Kilidi' : 'Aile Ayarları'}
+              className={`min-w-[44px] min-h-[44px] rounded-2xl flex items-center justify-center cursor-pointer transition-colors ${
+                childLockActive
+                  ? 'bg-[#FAF6EF] border border-[#E2D6C3] text-[#8B7867] hover:text-[#3B2B1F]'
+                  : 'bg-white border border-[#ECE2D2] text-[#3B2B1F] hover:border-[#F5B700]'
+              }`}
             >
-              <Settings className="w-5 h-5" />
+              {childLockActive ? <Lock className="w-4 h-4" /> : <Settings className="w-5 h-5" />}
             </button>
           </div>
         </div>
@@ -403,7 +500,7 @@ export default function App() {
       {/* Mobile Thumb-Zone Bottom Navigation Bar (64px) */}
       <nav
         aria-label="Alt menü"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-[#ECE2D2] pb-safe"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-30 nav-surface backdrop-blur-md border-t border-[#ECE2D2] pb-safe"
       >
         <div className="grid grid-cols-4 items-center h-16">
           {navItems.map(({ id, label, Icon }) => {
@@ -462,12 +559,54 @@ export default function App() {
         />
       )}
 
+      {/* Adult Verification Child-Lock Modal */}
+      {adultLockReason && (
+        <AdultLockModal
+          reason={adultLockReason}
+          onUnlockSettings={() => {
+            setAdultLockReason(null);
+            setSettingsPreUnlocked(true);
+            setSettingsOpen(true);
+          }}
+          onExitChildLock={() => {
+            setAdultLockReason(null);
+            setChildLockPersisted(false);
+            exitAppFullscreen();
+          }}
+          onCancel={() => {
+            setAdultLockReason(null);
+            if (childLockActive) {
+              requestAppFullscreen();
+              pushBackGuardState();
+            }
+          }}
+        />
+      )}
+
       {/* Parent Settings Modal */}
       {settingsOpen && (
         <ParentSettingsModal
           settings={settings}
+          initialUnlocked={settingsPreUnlocked}
+          childLockEnabled={childLockActive}
+          onToggleChildLock={() => {
+            const next = !childLockActive;
+            setChildLockPersisted(next);
+            if (next) {
+              requestAppFullscreen();
+              pushBackGuardState();
+            } else {
+              exitAppFullscreen();
+            }
+          }}
+          onStartChildLockNow={() => {
+            activateChildLock();
+          }}
           onSave={saveSettings}
-          onClose={() => setSettingsOpen(false)}
+          onClose={() => {
+            setSettingsOpen(false);
+            setSettingsPreUnlocked(false);
+          }}
           onTriggerRingNow={triggerIncomingCall}
           onResetProgress={() => {
             setStars(0);
