@@ -356,7 +356,7 @@ export function ParentSettingsModal({
                     spellCheck={false}
                     value={aiConfig.apiKey}
                     onChange={(e) => handleApiKeyChange(e.target.value)}
-                    placeholder="AIza..., nvapi-..., sk-or-..., gsk_..., sk-ant-... veya sk-..."
+                    placeholder="AIza..., AQ...., nvapi-..., sk-or-..., gsk_..., sk-ant-... veya sk-..."
                     className="flex-1 min-w-0 min-h-[46px] rounded-2xl border-2 border-[#ECE2D2] bg-[#FAF6EF] px-3 text-sm font-mono text-[#3B2B1F] focus:outline-none focus:border-[#6F58B8]"
                   />
                   <button
@@ -385,7 +385,7 @@ export function ParentSettingsModal({
 
               {aiConfig.apiKey.trim() && !detectedProvider && (
                 <p role="status" className="text-xs font-bold text-[#B86E00]">
-                  Anahtar ön eki tanınamadı. Desteklenenler: AIza, nvapi-, sk-or-, gsk_, sk-ant-, sk-.
+                  Anahtar ön eki tanınamadı. Desteklenenler: AIza, AQ., nvapi-, sk-or-, gsk_, sk-ant-, sk-.
                 </p>
               )}
 

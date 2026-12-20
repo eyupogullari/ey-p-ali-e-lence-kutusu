@@ -29,6 +29,7 @@ export interface AIProviderMeta {
   defaultBaseUrl: string;
   keyPlaceholder: string;
   prefix: string;
+  prefixes?: string[];
 }
 
 export interface DetectedAIProvider {
@@ -45,8 +46,9 @@ export const AI_PROVIDERS: AIProviderMeta[] = [
     defaultModel: 'gemini-2.5-flash',
     endpointLabel: 'Google Gemini REST API',
     defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    keyPlaceholder: 'AIza...',
+    keyPlaceholder: 'AIza... veya AQ....',
     prefix: 'AIza',
+    prefixes: ['AIza', 'AQ.'],
   },
   {
     id: 'nvidia',
@@ -110,20 +112,128 @@ export function sanitizeApiKey(raw: string): string {
 }
 
 export function detectProviderFromKey(apiKey: string): DetectedAIProvider | null {
-  const trimmed = sanitizeApiKey(apiKey);
+  const trimmed = sanitizeApiKey(apiKey).trim();
   if (!trimmed) return null;
   for (const id of KEY_DETECTION_ORDER) {
     const meta = AI_PROVIDERS.find((p) => p.id === id);
-    if (meta && trimmed.startsWith(meta.prefix)) {
+    if (!meta) continue;
+    const candidates = meta.prefixes && meta.prefixes.length > 0 ? meta.prefixes : [meta.prefix];
+    const matchedPrefix = candidates.find((p) => trimmed.startsWith(p));
+    if (matchedPrefix) {
       return {
         provider: meta.id,
         label: meta.label,
-        model: meta.defaultModel,
-        prefix: meta.prefix,
+        model: meta.id === 'groq' ? 'Otomatik aktif model' : meta.defaultModel,
+        prefix: matchedPrefix,
       };
     }
   }
   return null;
+}
+
+const GROQ_MODELS_URL = 'https://api.groq.com/openai/v1/models';
+const groqActiveModelCache = new Map<string, string>();
+
+const GROQ_PREFERRED_MODELS = [
+  'llama-3.1-8b-instant',
+  'llama-3.3-70b-versatile',
+  'llama3-8b-8192',
+  'llama3-70b-8192',
+  'gemma2-9b-it',
+  'mixtral-8x7b-32768',
+];
+
+const GROQ_EXCLUDED_MODEL_RE =
+  /whisper|guard|tts|playai|orpheus|embed|rerank|distil|compound|allam|safeguard|prompt-guard|moderation|vision/i;
+
+export function clearGroqModelCache(apiKey?: string): void {
+  if (apiKey) {
+    groqActiveModelCache.delete(sanitizeApiKey(apiKey));
+  } else {
+    groqActiveModelCache.clear();
+  }
+}
+
+export function pickActiveGroqChatModel(payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const rawList = (payload as { data?: unknown }).data;
+  if (!Array.isArray(rawList)) return null;
+
+  const eligible: string[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof (item as { id?: unknown }).id === 'string' ? (item as { id: string }).id.trim() : '';
+    const active = (item as { active?: unknown }).active;
+    if (!id || active === false) continue;
+    if (GROQ_EXCLUDED_MODEL_RE.test(id)) continue;
+    eligible.push(id);
+  }
+  if (eligible.length === 0) return null;
+
+  for (const preferred of GROQ_PREFERRED_MODELS) {
+    const match = eligible.find((id) => id === preferred);
+    if (match) return match;
+  }
+
+  const familyMatch = eligible.find((id) => /llama|qwen|gemma|deepseek|gpt-oss|mistral/i.test(id));
+  return familyMatch ?? eligible[0];
+}
+
+export async function resolveGroqActiveModel(
+  apiKey: string,
+  fetchImpl?: typeof fetch,
+  options: { forceRefresh?: boolean } = {}
+): Promise<string> {
+  const cleanedKey = sanitizeApiKey(apiKey);
+  if (!options.forceRefresh) {
+    const cached = groqActiveModelCache.get(cleanedKey);
+    if (cached) return cached;
+  }
+
+  const fetchFn = fetchImpl ?? fetch;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), 10000) : null;
+  try {
+    let res: Response;
+    try {
+      res = await fetchFn(GROQ_MODELS_URL, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${cleanedKey}`,
+        },
+        signal: controller?.signal,
+      });
+    } catch (err) {
+      throw classifyFetchError(err);
+    }
+
+    if (!res.ok) {
+      const detail = await readErrorDetail(res);
+      if (res.status === 401 || res.status === 403) {
+        throw new AIRequestError('http', `HTTP ${res.status}`, { status: res.status, detail });
+      }
+      return getProviderMeta('groq').defaultModel;
+    }
+
+    const data = await res.json();
+    const picked = pickActiveGroqChatModel(data);
+    if (picked) {
+      groqActiveModelCache.set(cleanedKey, picked);
+      return picked;
+    }
+    return getProviderMeta('groq').defaultModel;
+  } catch (err) {
+    const classified = classifyFetchError(err);
+    if (classified.kind === 'http' && (classified.status === 401 || classified.status === 403)) {
+      throw classified;
+    }
+    if (classified.kind === 'cors_or_network' || classified.kind === 'timeout') {
+      throw classified;
+    }
+    return getProviderMeta('groq').defaultModel;
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
 }
 
 export interface AIProviderConfig {
@@ -900,10 +1010,10 @@ export function formatAIErrorForParent(err: unknown, provider: AIProviderId): st
 
   // cors_or_network
   if (provider === 'nvidia') {
-    return 'Tarayıcı güvenlik (CORS) kısıtı nedeniyle NVIDIA NIM anahtarı doğrudan telefondan çalışmaz. Google Gemini (AIza...), OpenRouter (sk-or-...) veya Anthropic (sk-ant-...) kullanabilirsiniz.';
+    return 'Tarayıcı güvenlik (CORS) kısıtı nedeniyle NVIDIA NIM anahtarı doğrudan telefondan çalışmaz. Google Gemini (AIza... / AQ....), OpenRouter (sk-or-...) veya Anthropic (sk-ant-...) kullanabilirsiniz.';
   }
   if (provider === 'openai' || provider === 'groq') {
-    return `Tarayıcı güvenlik (CORS) veya ağ engeli nedeniyle ${meta.label} bağlantısı kurulamadı. Google Gemini (AIza...) anahtarı telefondan doğrudan çalışır.`;
+    return `Tarayıcı güvenlik (CORS) veya ağ engeli nedeniyle ${meta.label} bağlantısı kurulamadı. Google Gemini (AIza... / AQ....) anahtarı telefondan doğrudan çalışır.`;
   }
   return `${meta.label} sunucusuna ulaşılamadı. Tarayıcı eklentisi, reklam engelleyici veya ağ kısıtı olabilir.`;
 }
@@ -1065,47 +1175,76 @@ async function callOpenAICompatibleDirect(params: {
   systemInstruction: string;
   prompt: string;
   fetchImpl?: typeof fetch;
+  onResolvedModel?: (model: string) => void;
 }): Promise<string> {
   const endpoint = buildChatCompletionsUrl(params.provider, params.customBaseUrl);
   if (!endpoint) throw new AIRequestError('http', 'Invalid endpoint URL', { status: 400 });
   const fetchFn = params.fetchImpl ?? fetch;
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
-  try {
-    const meta = getProviderMeta(params.provider);
-    let res: Response;
+  const meta = getProviderMeta(params.provider);
+
+  const runOnce = async (modelToUse: string): Promise<string> => {
+    params.onResolvedModel?.(modelToUse);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
     try {
-      res = await fetchFn(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${params.apiKey}`,
-        },
-        body: JSON.stringify({
-          model: params.model || meta.defaultModel,
-          messages: [
-            { role: 'system', content: params.systemInstruction },
-            { role: 'user', content: params.prompt },
-          ],
-          max_tokens: 180,
-          temperature: 0.65,
-        }),
-        signal: controller?.signal,
-      });
+      let res: Response;
+      try {
+        res = await fetchFn(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${params.apiKey}`,
+          },
+          body: JSON.stringify({
+            model: modelToUse,
+            messages: [
+              { role: 'system', content: params.systemInstruction },
+              { role: 'user', content: params.prompt },
+            ],
+            max_tokens: 180,
+            temperature: 0.65,
+          }),
+          signal: controller?.signal,
+        });
+      } catch (err) {
+        throw classifyFetchError(err);
+      }
+      if (!res.ok) {
+        const detail = await readErrorDetail(res);
+        throw new AIRequestError('http', `HTTP ${res.status}`, { status: res.status, detail });
+      }
+      const data = await res.json();
+      const reply = extractTextFromChatCompletion(data);
+      if (!reply) throw new AIRequestError('empty', 'Empty reply');
+      return reply;
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
+  };
+
+  if (params.provider === 'groq') {
+    const activeModel = await resolveGroqActiveModel(params.apiKey, fetchFn);
+    try {
+      return await runOnce(activeModel);
     } catch (err) {
-      throw classifyFetchError(err);
+      const classified = classifyFetchError(err);
+      const isModelIssue =
+        classified.kind === 'http' &&
+        (classified.status === 404 ||
+          (classified.status === 400 && /model|decommission|not found/i.test(classified.detail ?? '')));
+      if (isModelIssue) {
+        clearGroqModelCache(params.apiKey);
+        const refreshedModel = await resolveGroqActiveModel(params.apiKey, fetchFn, { forceRefresh: true });
+        if (refreshedModel !== activeModel) {
+          return runOnce(refreshedModel);
+        }
+      }
+      throw classified;
     }
-    if (!res.ok) {
-      const detail = await readErrorDetail(res);
-      throw new AIRequestError('http', `HTTP ${res.status}`, { status: res.status, detail });
-    }
-    const data = await res.json();
-    const reply = extractTextFromChatCompletion(data);
-    if (!reply) throw new AIRequestError('empty', 'Empty reply');
-    return reply;
-  } finally {
-    if (timeout) clearTimeout(timeout);
   }
+
+  const chosenModel = params.model && params.model !== 'Otomatik aktif model' ? params.model : meta.defaultModel;
+  return runOnce(chosenModel);
 }
 
 async function callConfiguredProvider(params: {
@@ -1113,8 +1252,10 @@ async function callConfiguredProvider(params: {
   systemInstruction: string;
   prompt: string;
   fetchImpl?: typeof fetch;
+  onResolvedModel?: (model: string) => void;
 }): Promise<string> {
   if (params.config.provider === 'gemini') {
+    params.onResolvedModel?.(params.config.model || 'gemini-2.5-flash');
     return callGeminiDirect({
       apiKey: params.config.apiKey,
       model: params.config.model,
@@ -1124,6 +1265,7 @@ async function callConfiguredProvider(params: {
     });
   }
   if (params.config.provider === 'anthropic') {
+    params.onResolvedModel?.(params.config.model || 'claude-3-5-haiku-latest');
     return callAnthropicDirect({
       apiKey: params.config.apiKey,
       model: params.config.model,
@@ -1140,13 +1282,14 @@ async function callConfiguredProvider(params: {
     systemInstruction: params.systemInstruction,
     prompt: params.prompt,
     fetchImpl: params.fetchImpl,
+    onResolvedModel: params.onResolvedModel,
   });
 }
 
 export async function testAIProviderConfig(
   config: AIProviderConfig,
   fetchImpl?: typeof fetch
-): Promise<{ ok: boolean; message: string }> {
+): Promise<{ ok: boolean; message: string; resolvedModel?: string }> {
   const cleanedKey = sanitizeApiKey(config.apiKey);
   if (!cleanedKey) {
     return { ok: false, message: 'Lütfen önce geçerli bir API anahtarı girin.' };
@@ -1155,7 +1298,7 @@ export async function testAIProviderConfig(
   if (!detected && config.provider !== 'custom') {
     return {
       ok: false,
-      message: 'Anahtar ön eki tanınamadı (AIza, nvapi-, sk-or-, gsk_, sk-ant-, sk-).',
+      message: 'Anahtar ön eki tanınamadı (AIza, AQ., nvapi-, sk-or-, gsk_, sk-ant-, sk-).',
     };
   }
   const resolvedConfig = detected ? buildConfigFromApiKey(cleanedKey) : { ...config, apiKey: cleanedKey };
@@ -1165,15 +1308,23 @@ export async function testAIProviderConfig(
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return { ok: false, message: 'Telefon internete bağlı görünmüyor. Wi-Fi veya mobil veriyi kontrol edin.' };
   }
+  let usedModel = resolvedConfig.model;
   try {
     await callConfiguredProvider({
       config: resolvedConfig,
       systemInstruction: 'Sadece Merhaba yaz.',
       prompt: 'Merhaba',
       fetchImpl,
+      onResolvedModel: (m) => {
+        usedModel = m;
+      },
     });
     const meta = getProviderMeta(resolvedConfig.provider);
-    return { ok: true, message: `${meta.label} (${resolvedConfig.model}) bağlantısı başarılı!` };
+    return {
+      ok: true,
+      message: `${meta.label} (${usedModel}) bağlantısı başarılı!`,
+      resolvedModel: usedModel,
+    };
   } catch (err) {
     return {
       ok: false,

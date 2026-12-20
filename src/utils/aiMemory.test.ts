@@ -246,6 +246,12 @@ test('detectProviderFromKey identifies all 6 key prefixes in safe precedence ord
     model: 'gemini-2.5-flash',
     prefix: 'AIza',
   });
+  assert.deepEqual(detectProviderFromKey('  AQ.AbCdEfGh123  '), {
+    provider: 'gemini',
+    label: 'Google Gemini',
+    model: 'gemini-2.5-flash',
+    prefix: 'AQ.',
+  });
   assert.deepEqual(detectProviderFromKey('nvapi-abc123'), {
     provider: 'nvidia',
     label: 'NVIDIA NIM',
@@ -261,7 +267,7 @@ test('detectProviderFromKey identifies all 6 key prefixes in safe precedence ord
   assert.deepEqual(detectProviderFromKey('gsk_fastkey'), {
     provider: 'groq',
     label: 'Groq',
-    model: 'llama-3.1-8b-instant',
+    model: 'Otomatik aktif model',
     prefix: 'gsk_',
   });
   assert.deepEqual(detectProviderFromKey('sk-ant-api03-secret'), {
@@ -332,9 +338,23 @@ test('askDualModeAI auto-routes Gemini AIza, Anthropic sk-ant-, and Groq gsk_ ke
   assert.equal(anthropicRes.visual.label, 'KEDİ');
 
   const groqFetch = (async (input: string | URL | Request, init?: RequestInit) => {
-    assert.equal(String(input), 'https://api.groq.com/openai/v1/chat/completions');
+    const url = String(input);
+    if (url === 'https://api.groq.com/openai/v1/models') {
+      assert.equal((init?.headers as Record<string, string>)?.Authorization, 'Bearer gsk_demo_99');
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: 'whisper-large-v3', active: true },
+            { id: 'llama-guard-3-8b', active: true },
+            { id: 'llama-3.3-70b-versatile', active: true },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    assert.equal(url, 'https://api.groq.com/openai/v1/chat/completions');
     const body = JSON.parse(String(init?.body));
-    assert.equal(body.model, 'llama-3.1-8b-instant');
+    assert.equal(body.model, 'llama-3.3-70b-versatile');
     return new Response(
       JSON.stringify({
         choices: [{ message: { content: '[ETİKET: YILDIZ] Yıldızlar gece gökyüzünde pırıl pırıl parlar!' } }],
@@ -396,5 +416,63 @@ test('sanitizeApiKey strips mobile whitespace/zero-width chars and testAIProvide
   const badResult = await testAIProviderConfig(buildConfigFromApiKey('AIzaSyBadKey'), forbiddenFetch);
   assert.equal(badResult.ok, false);
   assert.match(badResult.message, /403/);
+});
+
+test('pickActiveGroqChatModel skips audio/guard/inactive models and AQ. routes to Gemini 2.5 Flash', async () => {
+  const { pickActiveGroqChatModel, clearGroqModelCache, testAIProviderConfig, buildConfigFromApiKey } =
+    await import('./aiMemory');
+
+  assert.equal(
+    pickActiveGroqChatModel({
+      data: [
+        { id: 'whisper-large-v3-turbo', active: true },
+        { id: 'playai-tts', active: true },
+        { id: 'llama-3.1-8b-instant', active: false },
+        { id: 'meta-llama/llama-4-scout-17b-16e-instruct', active: true },
+      ],
+    }),
+    'meta-llama/llama-4-scout-17b-16e-instruct'
+  );
+  assert.equal(pickActiveGroqChatModel({ data: [{ id: 'whisper-large-v3', active: true }] }), null);
+
+  clearGroqModelCache('gsk_test_aq_groq');
+  const groqTestFetch = (async (input: string | URL | Request) => {
+    if (String(input).endsWith('/models')) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: 'whisper-large-v3', active: true },
+            { id: 'qwen/qwen3-32b', active: true },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: 'Merhaba!' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const groqTest = await testAIProviderConfig(buildConfigFromApiKey('gsk_test_aq_groq'), groqTestFetch);
+  assert.equal(groqTest.ok, true);
+  assert.equal(groqTest.resolvedModel, 'qwen/qwen3-32b');
+  assert.match(groqTest.message, /qwen\/qwen3-32b/);
+
+  // AQ. trimmed key routes to Gemini 2.5 Flash
+  const aqFetch = (async (input: string | URL | Request) => {
+    assert.equal(
+      String(input),
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=AQ.Secret99'
+    );
+    return new Response(
+      JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Merhaba!' }] } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const aqResult = await testAIProviderConfig(buildConfigFromApiKey('  AQ.Secret99  '), aqFetch);
+  assert.equal(aqResult.ok, true);
+  assert.match(aqResult.message, /Google Gemini \(gemini-2\.5-flash\)/);
 });
 
