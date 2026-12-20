@@ -237,4 +237,115 @@ test('askDualModeAI routes OpenAI-compatible provider directly and saves visual 
   assert.equal(stored[0].visual?.label, 'KIRMIZI ELMA');
 });
 
+test('detectProviderFromKey identifies all 6 key prefixes in safe precedence order', async () => {
+  const { detectProviderFromKey, buildChatCompletionsUrl } = await import('./aiMemory');
 
+  assert.deepEqual(detectProviderFromKey('  AIzaSyDemoKey123  '), {
+    provider: 'gemini',
+    label: 'Google Gemini',
+    model: 'gemini-2.5-flash',
+    prefix: 'AIza',
+  });
+  assert.deepEqual(detectProviderFromKey('nvapi-abc123'), {
+    provider: 'nvidia',
+    label: 'NVIDIA NIM',
+    model: 'meta/llama-3.1-8b-instruct',
+    prefix: 'nvapi-',
+  });
+  assert.deepEqual(detectProviderFromKey('sk-or-v1-xyz'), {
+    provider: 'openrouter',
+    label: 'OpenRouter',
+    model: 'google/gemini-2.0-flash-001',
+    prefix: 'sk-or-',
+  });
+  assert.deepEqual(detectProviderFromKey('gsk_fastkey'), {
+    provider: 'groq',
+    label: 'Groq',
+    model: 'llama-3.1-8b-instant',
+    prefix: 'gsk_',
+  });
+  assert.deepEqual(detectProviderFromKey('sk-ant-api03-secret'), {
+    provider: 'anthropic',
+    label: 'Anthropic Claude',
+    model: 'claude-3-5-haiku-latest',
+    prefix: 'sk-ant-',
+  });
+  assert.deepEqual(detectProviderFromKey('sk-proj-999'), {
+    provider: 'openai',
+    label: 'OpenAI ChatGPT',
+    model: 'gpt-4o-mini',
+    prefix: 'sk-',
+  });
+  assert.equal(detectProviderFromKey(''), null);
+  assert.equal(detectProviderFromKey('unknown-prefix-123'), null);
+
+  assert.equal(buildChatCompletionsUrl('groq'), 'https://api.groq.com/openai/v1/chat/completions');
+  assert.equal(buildChatCompletionsUrl('openrouter'), 'https://openrouter.ai/api/v1/chat/completions');
+});
+
+test('askDualModeAI auto-routes Gemini AIza, Anthropic sk-ant-, and Groq gsk_ keys accurately', async () => {
+  const geminiFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    assert.equal(
+      url,
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
+    );
+    assert.equal((init?.headers as Record<string, string>)?.['x-goog-api-key'], 'AIzaSyFake123');
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          { content: { parts: [{ text: '[ETİKET: GÜNEŞ] Güneş gökyüzünde parlayan sıcak bir yıldızdır!' }] } },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const geminiRes = await askDualModeAI(
+    { message: 'Güneş nedir?', childName: 'Eyüp Ali', ageGroup: '2-3' },
+    { isOnline: true, apiKey: 'AIzaSyFake123', savedMemory: [], fetchImpl: geminiFetch, persistMemory: () => {} }
+  );
+  assert.equal(geminiRes.source, 'gemini');
+  assert.equal(geminiRes.visual.label, 'GÜNEŞ');
+
+  const anthropicFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    assert.equal(String(input), 'https://api.anthropic.com/v1/messages');
+    const headers = init?.headers as Record<string, string>;
+    assert.equal(headers['x-api-key'], 'sk-ant-demo-1');
+    assert.equal(headers['anthropic-dangerous-direct-browser-access'], 'true');
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.model, 'claude-3-5-haiku-latest');
+    return new Response(
+      JSON.stringify({
+        content: [{ type: 'text', text: '[ETİKET: KEDİ] Kedi yumuşacık tüylü bir arkadaştır!' }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const anthropicRes = await askDualModeAI(
+    { message: 'Kedi nedir?', childName: 'Eyüp Ali', ageGroup: '1-2' },
+    { isOnline: true, apiKey: 'sk-ant-demo-1', savedMemory: [], fetchImpl: anthropicFetch, persistMemory: () => {} }
+  );
+  assert.equal(anthropicRes.source, 'anthropic');
+  assert.equal(anthropicRes.visual.label, 'KEDİ');
+
+  const groqFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    assert.equal(String(input), 'https://api.groq.com/openai/v1/chat/completions');
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.model, 'llama-3.1-8b-instant');
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: '[ETİKET: YILDIZ] Yıldızlar gece gökyüzünde pırıl pırıl parlar!' } }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const groqRes = await askDualModeAI(
+    { message: 'Yıldız nedir?', childName: 'Eyüp Ali', ageGroup: '3-4' },
+    { isOnline: true, apiKey: 'gsk_demo_99', savedMemory: [], fetchImpl: groqFetch, persistMemory: () => {} }
+  );
+  assert.equal(groqRes.source, 'groq');
+  assert.equal(groqRes.visual.label, 'YILDIZ');
+});

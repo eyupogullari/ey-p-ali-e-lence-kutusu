@@ -12,7 +12,14 @@ import {
   type VisualBadge,
 } from './visualCards';
 
-export type AIProviderId = 'gemini' | 'openai' | 'nvidia' | 'custom';
+export type AIProviderId =
+  | 'gemini'
+  | 'nvidia'
+  | 'openrouter'
+  | 'groq'
+  | 'anthropic'
+  | 'openai'
+  | 'custom';
 
 export interface AIProviderMeta {
   id: AIProviderId;
@@ -21,42 +28,99 @@ export interface AIProviderMeta {
   endpointLabel: string;
   defaultBaseUrl: string;
   keyPlaceholder: string;
+  prefix: string;
+}
+
+export interface DetectedAIProvider {
+  provider: AIProviderId;
+  label: string;
+  model: string;
+  prefix: string;
 }
 
 export const AI_PROVIDERS: AIProviderMeta[] = [
   {
     id: 'gemini',
     label: 'Google Gemini',
-    defaultModel: 'gemini-helium',
-    endpointLabel: 'Google Gemini Interactions API',
+    defaultModel: 'gemini-2.5-flash',
+    endpointLabel: 'Google Gemini REST API',
     defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     keyPlaceholder: 'AIza...',
-  },
-  {
-    id: 'openai',
-    label: 'OpenAI (ChatGPT)',
-    defaultModel: 'gpt-4o-mini',
-    endpointLabel: 'OpenAI Chat Completions API',
-    defaultBaseUrl: 'https://api.openai.com/v1',
-    keyPlaceholder: 'sk-...',
+    prefix: 'AIza',
   },
   {
     id: 'nvidia',
-    label: 'NVIDIA API',
+    label: 'NVIDIA NIM',
     defaultModel: 'meta/llama-3.1-8b-instruct',
     endpointLabel: 'NVIDIA NIM API',
     defaultBaseUrl: 'https://integrate.api.nvidia.com/v1',
     keyPlaceholder: 'nvapi-...',
+    prefix: 'nvapi-',
   },
   {
-    id: 'custom',
-    label: 'OpenRouter / Özel Uyumlu API',
+    id: 'openrouter',
+    label: 'OpenRouter',
     defaultModel: 'google/gemini-2.0-flash-001',
-    endpointLabel: 'OpenAI uyumlu Base URL',
+    endpointLabel: 'OpenRouter Chat Completions API',
     defaultBaseUrl: 'https://openrouter.ai/api/v1',
     keyPlaceholder: 'sk-or-...',
+    prefix: 'sk-or-',
+  },
+  {
+    id: 'groq',
+    label: 'Groq',
+    defaultModel: 'llama-3.1-8b-instant',
+    endpointLabel: 'Groq Chat Completions API',
+    defaultBaseUrl: 'https://api.groq.com/openai/v1',
+    keyPlaceholder: 'gsk_...',
+    prefix: 'gsk_',
+  },
+  {
+    id: 'anthropic',
+    label: 'Anthropic Claude',
+    defaultModel: 'claude-3-5-haiku-latest',
+    endpointLabel: 'Anthropic Messages API',
+    defaultBaseUrl: 'https://api.anthropic.com/v1',
+    keyPlaceholder: 'sk-ant-...',
+    prefix: 'sk-ant-',
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI ChatGPT',
+    defaultModel: 'gpt-4o-mini',
+    endpointLabel: 'OpenAI Chat Completions API',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    keyPlaceholder: 'sk-...',
+    prefix: 'sk-',
   },
 ];
+
+// Order matters: more specific "sk-or-" and "sk-ant-" prefixes must precede "sk-".
+const KEY_DETECTION_ORDER: AIProviderId[] = [
+  'gemini',
+  'nvidia',
+  'openrouter',
+  'groq',
+  'anthropic',
+  'openai',
+];
+
+export function detectProviderFromKey(apiKey: string): DetectedAIProvider | null {
+  const trimmed = apiKey.trim();
+  if (!trimmed) return null;
+  for (const id of KEY_DETECTION_ORDER) {
+    const meta = AI_PROVIDERS.find((p) => p.id === id);
+    if (meta && trimmed.startsWith(meta.prefix)) {
+      return {
+        provider: meta.id,
+        label: meta.label,
+        model: meta.defaultModel,
+        prefix: meta.prefix,
+      };
+    }
+  }
+  return null;
+}
 
 export interface AIProviderConfig {
   provider: AIProviderId;
@@ -78,7 +142,8 @@ export interface SavedMemoryEntry {
 export const MEMORY_STORAGE_KEY = 'eyup_ali_ai_memory_v1';
 export const API_KEY_STORAGE_KEY = 'eyup_ali_gemini_key_v1';
 export const AI_CONFIG_STORAGE_KEY = 'eyup_ali_ai_config_v1';
-const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
+const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
+const ANTHROPIC_MESSAGES_URL = 'https://api.anthropic.com/v1/messages';
 const TR_WIKIPEDIA_API_URL = 'https://tr.wikipedia.org/w/api.php';
 const MAX_SAVED_ITEMS = 120;
 
@@ -512,6 +577,9 @@ export function clearSavedMemory(): void {
 }
 
 export function getProviderMeta(provider: AIProviderId): AIProviderMeta {
+  if (provider === 'custom') {
+    return AI_PROVIDERS.find((p) => p.id === 'openrouter') ?? AI_PROVIDERS[0];
+  }
   return AI_PROVIDERS.find((p) => p.id === provider) ?? AI_PROVIDERS[0];
 }
 
@@ -521,52 +589,88 @@ export function getDefaultAIConfig(provider: AIProviderId = 'gemini'): AIProvide
     provider: meta.id,
     apiKey: '',
     model: meta.defaultModel,
-    customBaseUrl: meta.id === 'custom' ? meta.defaultBaseUrl : '',
+    customBaseUrl: meta.id === 'openrouter' ? meta.defaultBaseUrl : '',
   };
 }
+
+export function buildConfigFromApiKey(apiKey: string): AIProviderConfig {
+  const cleanedKey = apiKey.trim();
+  const detected = detectProviderFromKey(cleanedKey);
+  if (detected) {
+    const meta = getProviderMeta(detected.provider);
+    return {
+      provider: detected.provider,
+      apiKey: cleanedKey,
+      model: detected.model,
+      customBaseUrl: detected.provider === 'openrouter' ? meta.defaultBaseUrl : '',
+    };
+  }
+  return {
+    ...getDefaultAIConfig('gemini'),
+    apiKey: cleanedKey,
+  };
+}
+
+const VALID_PROVIDER_IDS = new Set<AIProviderId>([
+  'gemini',
+  'nvidia',
+  'openrouter',
+  'groq',
+  'anthropic',
+  'openai',
+  'custom',
+]);
 
 export function loadAIConfig(): AIProviderConfig {
   try {
     const raw = localStorage.getItem(AI_CONFIG_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<AIProviderConfig>;
+      const apiKey = typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '';
+      const detected = detectProviderFromKey(apiKey);
+      if (detected) {
+        const meta = getProviderMeta(detected.provider);
+        return {
+          provider: detected.provider,
+          apiKey,
+          model: detected.model,
+          customBaseUrl: detected.provider === 'openrouter' ? meta.defaultBaseUrl : '',
+        };
+      }
       const provider: AIProviderId =
-        parsed.provider === 'gemini' ||
-        parsed.provider === 'openai' ||
-        parsed.provider === 'nvidia' ||
-        parsed.provider === 'custom'
-          ? parsed.provider
-          : 'gemini';
+        parsed.provider && VALID_PROVIDER_IDS.has(parsed.provider) ? parsed.provider : 'gemini';
       const meta = getProviderMeta(provider);
       return {
         provider,
-        apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '',
+        apiKey,
         model: typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : meta.defaultModel,
         customBaseUrl: typeof parsed.customBaseUrl === 'string' && parsed.customBaseUrl.trim()
           ? parsed.customBaseUrl.trim()
-          : provider === 'custom'
+          : provider === 'openrouter' || provider === 'custom'
             ? meta.defaultBaseUrl
             : '',
       };
     }
     // Backward compatibility with legacy Gemini-only storage key
     const legacyKey = (localStorage.getItem(API_KEY_STORAGE_KEY) ?? '').trim();
-    return {
-      ...getDefaultAIConfig('gemini'),
-      apiKey: legacyKey,
-    };
+    return buildConfigFromApiKey(legacyKey);
   } catch {
     return getDefaultAIConfig('gemini');
   }
 }
 
 export function saveAIConfig(config: AIProviderConfig): void {
-  const meta = getProviderMeta(config.provider);
+  const cleanedKey = config.apiKey.trim();
+  const detected = detectProviderFromKey(cleanedKey);
+  const resolved = detected ? buildConfigFromApiKey(cleanedKey) : config;
+  const meta = getProviderMeta(resolved.provider);
   const cleaned: AIProviderConfig = {
     provider: meta.id,
-    apiKey: config.apiKey.trim(),
-    model: config.model.trim() || meta.defaultModel,
-    customBaseUrl: config.customBaseUrl.trim() || (meta.id === 'custom' ? meta.defaultBaseUrl : ''),
+    apiKey: cleanedKey,
+    model: detected ? detected.model : resolved.model.trim() || meta.defaultModel,
+    customBaseUrl:
+      resolved.customBaseUrl.trim() ||
+      (meta.id === 'openrouter' || meta.id === 'custom' ? meta.defaultBaseUrl : ''),
   };
   try {
     localStorage.setItem(AI_CONFIG_STORAGE_KEY, JSON.stringify(cleaned));
@@ -638,6 +742,8 @@ export function parseLabeledAIReply(rawText: string): { visualLabel?: string; re
 export function buildChatCompletionsUrl(provider: AIProviderId, customBaseUrl = ''): string | null {
   if (provider === 'openai') return 'https://api.openai.com/v1/chat/completions';
   if (provider === 'nvidia') return 'https://integrate.api.nvidia.com/v1/chat/completions';
+  if (provider === 'groq') return 'https://api.groq.com/openai/v1/chat/completions';
+  if (provider === 'openrouter') return 'https://openrouter.ai/api/v1/chat/completions';
   if (provider === 'custom') {
     const base = (customBaseUrl || 'https://openrouter.ai/api/v1').trim().replace(/\/+$/, '');
     if (!base.startsWith('https://')) return null;
@@ -688,6 +794,34 @@ function extractTextFromChatCompletion(payload: unknown): string {
   return '';
 }
 
+function extractTextFromGeminiContent(payload: unknown): string {
+  if (!payload || typeof payload !== 'object') return '';
+  const obj = payload as {
+    candidates?: Array<{
+      content?: { parts?: Array<{ text?: unknown }> };
+    }>;
+  };
+  const parts = obj.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return '';
+  return parts
+    .map((p) => (p && typeof p.text === 'string' ? p.text : ''))
+    .join('')
+    .trim();
+}
+
+function extractTextFromAnthropic(payload: unknown): string {
+  if (!payload || typeof payload !== 'object') return '';
+  const obj = payload as {
+    content?: Array<{ type?: string; text?: unknown }>;
+  };
+  if (!Array.isArray(obj.content)) return '';
+  return obj.content
+    .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text as string)
+    .join('')
+    .trim();
+}
+
 async function callGeminiDirect(params: {
   apiKey: string;
   model: string;
@@ -698,25 +832,71 @@ async function callGeminiDirect(params: {
   const fetchFn = params.fetchImpl ?? fetch;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
+  const modelId = encodeURIComponent(params.model || 'gemini-2.5-flash');
   try {
-    const res = await fetchFn(GEMINI_INTERACTIONS_URL, {
+    const res = await fetchFn(`${GEMINI_API_BASE_URL}/${modelId}:generateContent`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'x-goog-api-key': params.apiKey,
       },
       body: JSON.stringify({
-        model: params.model || 'gemini-helium',
-        input: params.prompt,
-        system_instruction: params.systemInstruction,
-        generation_config: { thinking_level: 'minimal' },
-        store: false,
+        systemInstruction: {
+          parts: [{ text: params.systemInstruction }],
+        },
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: params.prompt }],
+          },
+        ],
+        generationConfig: {
+          maxOutputTokens: 200,
+          temperature: 0.65,
+        },
       }),
       signal: controller?.signal,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
-    const reply = extractTextFromInteraction(data);
+    const reply = extractTextFromGeminiContent(data) || extractTextFromInteraction(data);
+    if (!reply) throw new Error('Empty reply');
+    return reply;
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
+async function callAnthropicDirect(params: {
+  apiKey: string;
+  model: string;
+  systemInstruction: string;
+  prompt: string;
+  fetchImpl?: typeof fetch;
+}): Promise<string> {
+  const fetchFn = params.fetchImpl ?? fetch;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
+  try {
+    const res = await fetchFn(ANTHROPIC_MESSAGES_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': params.apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      },
+      body: JSON.stringify({
+        model: params.model || 'claude-3-5-haiku-latest',
+        max_tokens: 180,
+        system: params.systemInstruction,
+        messages: [{ role: 'user', content: params.prompt }],
+      }),
+      signal: controller?.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const reply = extractTextFromAnthropic(data);
     if (!reply) throw new Error('Empty reply');
     return reply;
   } finally {
@@ -782,6 +962,15 @@ async function callConfiguredProvider(params: {
       fetchImpl: params.fetchImpl,
     });
   }
+  if (params.config.provider === 'anthropic') {
+    return callAnthropicDirect({
+      apiKey: params.config.apiKey,
+      model: params.config.model,
+      systemInstruction: params.systemInstruction,
+      prompt: params.prompt,
+      fetchImpl: params.fetchImpl,
+    });
+  }
   return callOpenAICompatibleDirect({
     provider: params.config.provider,
     apiKey: params.config.apiKey,
@@ -800,7 +989,15 @@ export async function testAIProviderConfig(
   if (!cleanedKey) {
     return { ok: false, message: 'Lütfen önce geçerli bir API anahtarı girin.' };
   }
-  if (config.provider === 'custom' && !buildChatCompletionsUrl('custom', config.customBaseUrl)) {
+  const detected = detectProviderFromKey(cleanedKey);
+  if (!detected && config.provider !== 'custom') {
+    return {
+      ok: false,
+      message: 'Anahtar ön eki tanınamadı (AIza, nvapi-, sk-or-, gsk_, sk-ant-, sk-).',
+    };
+  }
+  const resolvedConfig = detected ? buildConfigFromApiKey(cleanedKey) : { ...config, apiKey: cleanedKey };
+  if (resolvedConfig.provider === 'custom' && !buildChatCompletionsUrl('custom', resolvedConfig.customBaseUrl)) {
     return { ok: false, message: 'Özel API adresi https:// ile başlamalıdır.' };
   }
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -808,22 +1005,22 @@ export async function testAIProviderConfig(
   }
   try {
     await callConfiguredProvider({
-      config: { ...config, apiKey: cleanedKey },
+      config: resolvedConfig,
       systemInstruction: 'Sadece "Merhaba!" yaz.',
       prompt: 'Test',
     });
-    const meta = getProviderMeta(config.provider);
-    return { ok: true, message: `${meta.label} bağlantısı başarılı! Canlı yanıt aktif.` };
+    const meta = getProviderMeta(resolvedConfig.provider);
+    return { ok: true, message: `${meta.label} (${resolvedConfig.model}) bağlantısı başarılı!` };
   } catch {
     return {
       ok: false,
-      message: 'Bağlantı doğrulanamadı. Anahtarı, model adını ve internet bağlantınızı kontrol edin.',
+      message: 'Bağlantı doğrulanamadı. Anahtarı ve internet bağlantınızı kontrol edin.',
     };
   }
 }
 
 export async function testGeminiApiKey(apiKey: string): Promise<{ ok: boolean; message: string }> {
-  return testAIProviderConfig({ ...getDefaultAIConfig('gemini'), apiKey });
+  return testAIProviderConfig(buildConfigFromApiKey(apiKey));
 }
 
 export interface DualModeAIRequest {
@@ -844,7 +1041,7 @@ export interface DualModeAIRequest {
 export interface DualModeAIResult {
   reply: string;
   visual: VisualBadge;
-  source: 'gemini' | 'openai' | 'nvidia' | 'custom' | 'wikipedia' | 'memory' | 'offline';
+  source: AIProviderId | 'wikipedia' | 'memory' | 'offline';
 }
 
 export interface DualModeAIDeps {
@@ -861,10 +1058,11 @@ export async function askDualModeAI(
   deps: DualModeAIDeps = {}
 ): Promise<DualModeAIResult> {
   const baseConfig = deps.aiConfig ?? loadAIConfig();
-  const activeConfig: AIProviderConfig = {
-    ...baseConfig,
-    apiKey: (deps.apiKey !== undefined ? deps.apiKey : baseConfig.apiKey).trim(),
-  };
+  const rawKey = (deps.apiKey !== undefined ? deps.apiKey : baseConfig.apiKey).trim();
+  const detected = detectProviderFromKey(rawKey);
+  const activeConfig: AIProviderConfig = detected
+    ? buildConfigFromApiKey(rawKey)
+    : { ...baseConfig, apiKey: rawKey };
   const isOnline = deps.isOnline !== undefined
     ? deps.isOnline
     : typeof navigator === 'undefined'

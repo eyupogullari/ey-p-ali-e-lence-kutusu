@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   Bell,
+  CheckCircle2,
   Database,
   Eye,
   EyeOff,
@@ -17,17 +18,16 @@ import { ANIMALS, type AgeGroup, type AppSettings } from '../data/animals';
 import { OFFLINE_QA_BANK } from '../data/offlineKnowledge';
 import { AGE_PROFILES, verifyParentGate } from '../game/gameLogic';
 import {
-  AI_PROVIDERS,
+  buildConfigFromApiKey,
   clearAIConfigKey,
   clearSavedMemory,
   deleteMemoryEntry,
-  getProviderMeta,
+  detectProviderFromKey,
   loadAIConfig,
   loadSavedMemory,
   saveAIConfig,
   testAIProviderConfig,
   type AIProviderConfig,
-  type AIProviderId,
   type SavedMemoryEntry,
 } from '../utils/aiMemory';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -81,7 +81,7 @@ export function ParentSettingsModal({
   const [memoryEntries, setMemoryEntries] = useState<SavedMemoryEntry[]>(() => loadSavedMemory());
   const [showMemoryList, setShowMemoryList] = useState(false);
 
-  const currentProviderMeta = getProviderMeta(aiConfig.provider);
+  const detectedProvider = detectProviderFromKey(aiConfig.apiKey);
 
   const handleGateChoice = (answer: number) => {
     if (verifyParentGate(2, 3, answer)) {
@@ -94,14 +94,8 @@ export function ParentSettingsModal({
     }
   };
 
-  const handleProviderChange = (nextProvider: AIProviderId) => {
-    const meta = getProviderMeta(nextProvider);
-    setAiConfig((prev) => ({
-      ...prev,
-      provider: nextProvider,
-      model: meta.defaultModel,
-      customBaseUrl: nextProvider === 'custom' ? prev.customBaseUrl || meta.defaultBaseUrl : '',
-    }));
+  const handleApiKeyChange = (value: string) => {
+    setAiConfig(buildConfigFromApiKey(value));
     setKeyStatus(null);
   };
 
@@ -171,7 +165,7 @@ export function ParentSettingsModal({
             <div>
               <h3 className="font-display text-xl font-bold text-[#3B2B1F]">Ebeveyn Kontrolü</h3>
               <p className="text-sm text-[#6E5B4C] mt-1">
-                Ayarlara, API sağlayıcı seçimine ve hafıza yönetimine girmek için işlemi yanıtlayın:
+                Ayarlara, API anahtarına ve hafıza yönetimine girmek için işlemi yanıtlayın:
               </p>
               <p className="font-display text-3xl font-bold text-[#3B2B1F] mt-3">2 + 3 = ?</p>
             </div>
@@ -318,84 +312,23 @@ export function ParentSettingsModal({
               </button>
             </div>
 
-            {/* Parent-only Multi-Provider AI Settings (optional) */}
+            {/* Parent-only Auto-Detect API Key (optional) */}
             <div className="pt-4 border-t-2 border-[#ECE2D2] space-y-3">
               <div className="flex items-start gap-2.5">
                 <KeyRound className="w-5 h-5 text-[#6F58B8] mt-0.5 shrink-0" />
                 <div>
                   <p className="text-sm font-bold text-[#3B2B1F]">
-                    Yapay Zeka Sağlayıcısı ve API Anahtarı (İsteğe Bağlı)
+                    API Anahtarı (İsteğe Bağlı)
                   </p>
                   <p className="text-xs text-[#6E5B4C] mt-0.5 leading-snug">
-                    Anahtar gerekmez: boş bırakırsanız ücretsiz Türkçe Vikipedi ve yerel hafıza çalışır. İsterseniz seçtiğiniz sağlayıcının anahtarını girebilirsiniz (yalnızca bu cihazda saklanır).
+                    Anahtar gerekmez: boş bırakırsanız ücretsiz Türkçe Vikipedi ve yerel hafıza çalışır. Anahtar yapıştırırsanız sağlayıcı ve hızlı model otomatik algılanır (yalnızca bu cihazda saklanır).
                   </p>
                 </div>
               </div>
-
-              <div>
-                <label htmlFor="ai-provider-select" className="block text-xs font-bold text-[#6E5B4C] mb-1">
-                  Sağlayıcı Seçin
-                </label>
-                <select
-                  id="ai-provider-select"
-                  value={aiConfig.provider}
-                  onChange={(e) => handleProviderChange(e.target.value as AIProviderId)}
-                  className="w-full min-h-[46px] rounded-2xl border-2 border-[#ECE2D2] bg-[#FAF6EF] px-3 text-sm font-bold text-[#3B2B1F]"
-                >
-                  {AI_PROVIDERS.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label htmlFor="ai-model-input" className="block text-xs font-bold text-[#6E5B4C]">
-                    Model Adı
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setAiConfig((prev) => ({ ...prev, model: currentProviderMeta.defaultModel }))}
-                    className="text-xs font-bold text-[#6F58B8] hover:underline cursor-pointer"
-                  >
-                    Varsayılanı kullan
-                  </button>
-                </div>
-                <input
-                  id="ai-model-input"
-                  type="text"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={aiConfig.model}
-                  onChange={(e) => setAiConfig((prev) => ({ ...prev, model: e.target.value }))}
-                  placeholder={currentProviderMeta.defaultModel}
-                  className="w-full min-h-[44px] rounded-2xl border-2 border-[#ECE2D2] bg-[#FAF6EF] px-3 text-sm font-mono text-[#3B2B1F] focus:outline-none focus:border-[#6F58B8]"
-                />
-              </div>
-
-              {aiConfig.provider === 'custom' && (
-                <div>
-                  <label htmlFor="ai-baseurl-input" className="block text-xs font-bold text-[#6E5B4C] mb-1">
-                    API Adresi (Base URL)
-                  </label>
-                  <input
-                    id="ai-baseurl-input"
-                    type="url"
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={aiConfig.customBaseUrl}
-                    onChange={(e) => setAiConfig((prev) => ({ ...prev, customBaseUrl: e.target.value }))}
-                    placeholder="https://openrouter.ai/api/v1"
-                    className="w-full min-h-[44px] rounded-2xl border-2 border-[#ECE2D2] bg-[#FAF6EF] px-3 text-sm font-mono text-[#3B2B1F] focus:outline-none focus:border-[#6F58B8]"
-                  />
-                </div>
-              )}
 
               <div>
                 <label htmlFor="gemini-api-key-input" className="block text-xs font-bold text-[#6E5B4C] mb-1">
-                  API Anahtarı ({currentProviderMeta.label})
+                  API Anahtarı
                 </label>
                 <div className="flex items-center gap-2">
                   <input
@@ -404,26 +337,45 @@ export function ParentSettingsModal({
                     autoComplete="off"
                     spellCheck={false}
                     value={aiConfig.apiKey}
-                    onChange={(e) => setAiConfig((prev) => ({ ...prev, apiKey: e.target.value }))}
-                    placeholder={currentProviderMeta.keyPlaceholder}
-                    className="flex-1 min-h-[46px] rounded-2xl border-2 border-[#ECE2D2] bg-[#FAF6EF] px-3 text-sm font-mono text-[#3B2B1F] focus:outline-none focus:border-[#6F58B8]"
+                    onChange={(e) => handleApiKeyChange(e.target.value)}
+                    placeholder="AIza..., nvapi-..., sk-or-..., gsk_..., sk-ant-... veya sk-..."
+                    className="flex-1 min-w-0 min-h-[46px] rounded-2xl border-2 border-[#ECE2D2] bg-[#FAF6EF] px-3 text-sm font-mono text-[#3B2B1F] focus:outline-none focus:border-[#6F58B8]"
                   />
                   <button
                     type="button"
                     onClick={() => setShowApiKey((v) => !v)}
                     aria-label={showApiKey ? 'Anahtarı gizle' : 'Anahtarı göster'}
-                    className="min-w-[46px] min-h-[46px] rounded-2xl border-2 border-[#ECE2D2] bg-white flex items-center justify-center text-[#6E5B4C] cursor-pointer"
+                    className="min-w-[46px] min-h-[46px] shrink-0 rounded-2xl border-2 border-[#ECE2D2] bg-white flex items-center justify-center text-[#6E5B4C] cursor-pointer"
                   >
                     {showApiKey ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
                   </button>
                 </div>
               </div>
 
+              {detectedProvider && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="inline-flex flex-wrap items-center gap-2 rounded-2xl bg-[#E9F7EC] border-2 border-[#B8E6C1] px-3.5 py-2 text-xs font-bold text-[#25803D]"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>
+                    {detectedProvider.label} ({detectedProvider.model})
+                  </span>
+                </div>
+              )}
+
+              {aiConfig.apiKey.trim() && !detectedProvider && (
+                <p role="status" className="text-xs font-bold text-[#B86E00]">
+                  Anahtar ön eki tanınamadı. Desteklenenler: AIza, nvapi-, sk-or-, gsk_, sk-ant-, sk-.
+                </p>
+              )}
+
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={handleTestKey}
-                  disabled={testingKey || !aiConfig.apiKey.trim()}
+                  disabled={testingKey || !aiConfig.apiKey.trim() || !detectedProvider}
                   className="min-h-[44px] px-4 rounded-2xl bg-[#EEE9FA] text-[#553D9E] font-bold text-sm disabled:opacity-45 cursor-pointer"
                 >
                   {testingKey ? 'Test ediliyor...' : 'Bağlantıyı Test Et'}

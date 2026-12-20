@@ -20,6 +20,7 @@ import { ParentSettingsModal } from './components/ParentSettingsModal';
 import { AdultLockModal } from './components/AdultLockModal';
 import { OfflineBanner } from './components/OfflineBanner';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { UpdatePromptModal } from './components/UpdatePromptModal';
 import { playDialTone, playTapSound, unlockAudioEngine } from './utils/sound';
 import {
   exitAppFullscreen,
@@ -237,16 +238,19 @@ export default function App() {
 
   if (showOnboarding) {
     return (
-      <AgeOnboarding
-        initialName={settings.childName}
-        initialAge={settings.ageGroup}
-        onComplete={(name, chosenAge) => {
-          playTapSound(settings.sfxEnabled);
-          saveSettings({ ...settings, childName: name, ageGroup: chosenAge });
-          setShowOnboarding(false);
-          activateChildLock();
-        }}
-      />
+      <>
+        <AgeOnboarding
+          initialName={settings.childName}
+          initialAge={settings.ageGroup}
+          onComplete={(name, chosenAge) => {
+            playTapSound(settings.sfxEnabled);
+            saveSettings({ ...settings, childName: name, ageGroup: chosenAge });
+            setShowOnboarding(false);
+            activateChildLock();
+          }}
+        />
+        <UpdatePromptModal />
+      </>
     );
   }
 
@@ -621,6 +625,7 @@ export default function App() {
       )}
 
       <OfflineBanner />
+      <UpdatePromptModal />
     </div>
   );
 }
